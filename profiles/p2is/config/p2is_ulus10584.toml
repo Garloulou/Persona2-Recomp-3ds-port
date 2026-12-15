@@ -1,0 +1,36 @@
+[game]
+name = "Persona 2: Innocent Sin"
+disc_id = "ULUS-10584"
+save_id = "ULUS10584"
+region = "NTSC-U"
+ram_mb = 64
+sim_hz = 30
+skip_install_data = true
+
+[input]
+executable = "game/EBOOT.ELF"
+game_root = "game/PSP_GAME/USRDIR"
+
+[output]
+analysis_dir = "analysis"
+generated_dir = "generated"
+
+[analysis]
+module_name = "pspsys"
+eboot_bin_sha256 = "cf55c3c7cf6c1ec375c3afc304b243a0cb48b34dce3f83b9b3f204d2e7ed693e"
+eboot_elf_sha256 = "7b6535864d047d044416535b04ff6419adfc7247a4896904ceff4f89fb0d9677"
+load_base = "0x08804000"
+entry_runtime = "0x08804108"
+gp = "0x08CAA400"
+relocations = 182832
+import_count = 212
+import_libraries = 22
+function_seed_count = 10610
+generated_translation_units = 213
+
+[known_quirks]
+# Reference notes from PPSSPP oracle:
+# - Simulation speed is tightly coupled to 30 FPS; lock logic at 30 Hz.
+# - Overworld framebuffer blending can render overly dark without matching CLUT/blend state.
+# - ATRAC3/3+ (.at3) music streaming requires deterministic audio timing without frameskip.
+# - Optional DLC theater quest compatibility: sayucchin/Persona-2-IS-DLC-enabler.

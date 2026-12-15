@@ -1,0 +1,178 @@
+{
+  "profiles/mhp3rd/host/audio/audio_sink.hpp": {
+    "sha256": "8567e9ef3cb07f9eba8fcd1a2bb24931dc1cea549d46b3af46cb9b3dacc45fbc",
+    "reason": "AudioSink method declarations have no standalone LLVM line map. Their out-of-line implementations and actual SDL output-gain behavior are covered by renderer/audio regression tests and remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/settings/settings.hpp": {
+    "sha256": "8854415e8ff48f453a93a563d8f0a7539e6d4637b3aad2501464a7792f311074",
+    "reason": "Reviewed settings declarations and aggregate defaults only, including independent damage-number, monster-HP mode, normalized placement and panel-scale settings. Default, round-trip, invalid-value, bounds and actual menu/reset tests cover the out-of-line behavior; no executable body is exempted."
+  },
+  "profiles/mhp3rd/host/perf/perf_overlay.hpp": {
+    "sha256": "48d8fd2b2912a0231e0d8293bf0f9027a091235c0bae95d68845a6d4a058bc79",
+    "reason": "Reviewed constants and function declarations only; no executable function body is exempted. Compact text, bounds, scaling and renderer captures are tested in the out-of-line implementations, which remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/app_paths.hpp": {
+    "sha256": "17ac7c479a32e74dc2b1e80cce27db2e2d601cfdac31926a25006d5528eba4c9",
+    "reason": "Function declarations and aggregate fields have no standalone LLVM line map; corresponding implementation mappings remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/mods/mhp3rd_mods.hpp": {
+    "sha256": "f9167beb23f644a3eea5f4fc88b3e88343a792a921812510760a6cf23fa83c89",
+    "reason": "Function declarations and aggregate fields have no standalone LLVM line map. Reviewed additions expose a bounded archive-read declaration and result fields only; executable implementation and archive/runtime regressions remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/platform/android_documents.hpp": {
+    "sha256": "ed456c89390a6e945a44d2f1b98923ee963b84250a78003e6533a404fb9714e5",
+    "reason": "Reviewed function/class declarations and aggregate member defaults only; no standalone function body is exempted. Folder staging, JNI transport and menu implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/translation_screen.hpp": {
+    "sha256": "e55cdb8c8f28548d5e409e1295357819ac84b2858482ce7e60b0c5a1353040d2",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/fonts/game_font.hpp": {
+    "sha256": "9223159afa8d5a6a8abd8de9847bdf72bec22c45ee24ecad398ebf6df2ef2e2d",
+    "reason": "Reviewed comments and a character-class function declaration only; no executable body is exempted. The shared classifier and half-width glyph rasterization are tested in the kernel/font suite and remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/platform/android_jni.hpp": {
+    "sha256": "37be29a64d74990724f832706414997bca88ccf277b1b4e35f4e0132510ea91d",
+    "reason": "Reviewed function/class declarations and aggregate member defaults only; no standalone function body is exempted. Folder staging, JNI transport and menu implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/mods_screen.hpp": {
+    "sha256": "97759551dd1168a8ef3661dabda2ea4419bc079586be6d91a39c38a11c66b6bd",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/touch_editor.hpp": {
+    "sha256": "43177edc1f48321d457195b078ca235bcabe3a2d8dac69ac525937bfaca6ca5d",
+    "reason": "Reviewed comments and function declarations only; the change documents the shared PSP and Action editor. No executable body is exempted. Editor implementations and renderer/UI regression tests remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/touch_overlay.hpp": {
+    "sha256": "ae5d6037cd35c2767930c3d9273196f19564105cedc0caeb71ed9d6da90f87e8",
+    "reason": "Reviewed aggregate direction-mask field only; no executable body is exempted. Action and PSP D-pad drawing is exercised by renderer/touch UI tests and remains subject to the normal diff gate. Live Long Sword availability, bounded transition parsing, window boundaries, cancellation, unknown fallback and real SDL/arrow rendering have synthetic regressions."
+  },
+  "profiles/mhp3rd/host/ui/layered_armor_screen.hpp": {
+    "sha256": "61a2f0c3478ed10402ca8a33e514affb10a7036eb4dd97755041e5c970645721",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/platform/android_display.hpp": {
+    "sha256": "90e5ee597fbc6e1b5f91702c3fc588813a1065be286e1c415b2ec82107336843",
+    "reason": "Reviewed opaque type and function declarations only; no executable code is exempted. The runtime API adapter and frame-rate policy remain subject to normal diff coverage."
+  },
+  "profiles/mhp3rd/host/camera/game_camera.hpp": {
+    "sha256": "224909da844c892fd564054fd66da0a4eb708b2a3b8527be4643ffcc9cefdcdb",
+    "reason": "Reviewed include, read-only follow-point and second-stick declarations and the SecondStick aggregate with its rest defaults; no executable header body is exempted. The follow point's valid, stale, nonfinite and foreign-runtime cases, the vertical hold and every second-stick state (driven, held, aiming, mouse turn, option off) are exercised in analog_camera_tests.cpp; implementation mappings keep the normal diff gate."
+  },
+  "profiles/mhp3rd/host/debug/game_state.hpp": {
+    "sha256": "958d0b370bbbb33fdb31c7caee12726eef14ef16d8967604be95ba014fd17009",
+    "reason": "Reviewed declarations and constant actor offsets only: the observed-actor parameter, the hunter and actor layout, actors_near, cheat_command and the held-actor functions. Dynamic actor coordinates, loaded files, scans, holds, releases, cheats, invalid input and unchanged guest memory are verified in debug_tools_tests.cpp; no executable body is exempted."
+  },
+  "profiles/mhp3rd/host/ui/input_script.hpp": {
+    "sha256": "68d61cf3e90826eaa3ca013eb65f166436a81b4777cd9cf83c45878ef97f5e94",
+    "reason": "Reviewed documentation-only additions for physical scancodes and owned window lifecycle commands. Parsing, input/release behavior and rejection cases are tested in the out-of-line implementation; no executable header body changed."
+  },
+  "profiles/mhp3rd/host/gpu/vulkan_renderer.hpp": {
+    "sha256": "3fb867ff525906ada2d7523484f7f3e91c6a241cf1510fb7386221616148cc24",
+    "reason": "Reviewed activation-consumer and full-skinning-span policy declarations/comments only; no executable header body changed. Renderer/UI regressions cover compatibility activation, one-shot consumption, expiry, interpolation and ordinary presentation; GE fixtures retain previously unreferenced vertices for temporal replay. Out-of-line implementations remain subject to the normal diff gate. Adaptive touch accessors are declarations only; touch/render input behavior remains covered by the out-of-line regression suites."
+  },
+  "profiles/mhp3rd/host/gpu/texture_pack_import.hpp": {
+    "sha256": "238e36ba2e5b2ce197d432c60bf80cde774e28d3f4eb8bcb3eb80412eab41b5a",
+    "reason": "Reviewed installed-pack removal function declaration only; no executable body is exempted. Removal, rejection and file-preservation behavior is covered by texture-pack and renderer/UI tests and remains subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/texture_pack_screen.hpp": {
+    "sha256": "fb3c02e76f015d3c53fa86f3f76b5178889a9c7aa252d94357f4dc6903606a24",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/widgets.hpp": {
+    "sha256": "8a4bd1068941cd8a7805074e4515e981c9d3d1aacb7d70c9c46c45e8d681ff50",
+    "reason": "Reviewed function declarations and aggregate fields, including the explicit extended-help string and touch-density sizing declaration; no executable body is exempted. Renderer/UI contracts cover density boundaries, Free Camera help, guide dismissal and scrollable footer/hint layout. Out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/gpu/game_hud.hpp": {
+    "sha256": "a60ac56430a96bb0b205b8001b20dc51d16c67329c87b0efd4c6df592bab8caa",
+    "reason": "Reviewed function declarations and comments only; no executable body is exempted. Quest block ownership and deferred packet/queue tags have synthetic regressions, and real-game tracing/manual HUD verification remains a separate device scenario. Implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/gpu/hud_layout.hpp": {
+    "sha256": "9e68ebba616a5b59ecbd062997f694a7e8015f23095162c6b16f98c8dd1f05c8",
+    "reason": "Reviewed types, constants, function declarations and defaulted comparison operators; no handwritten function body is exempted. Independent block geometry, movement speed/diagonals, clipping, bounds and settings persistence are tested in out-of-line implementations subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/gpu/hud_packets.hpp": {
+    "sha256": "b3c85c62ffdefc216816fb8056f8470f153e957b2b9fea12f88caea54a7e51ca",
+    "reason": "Reviewed class/function declarations and private storage only; no executable body is exempted. Packet overwrite, range bounds and deferred glyph/icon ownership implementations have synthetic tests and remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/hud_editor.hpp": {
+    "sha256": "2f8876d4c41f4c9d62df75dfa51391b5d9ac7cb6cf4f903d00d7f5a9cf95e07d",
+    "reason": "Reviewed function declarations and comments only; no executable body is exempted. Editor implementation is tested with SDL/ImGui pointer events, keyboard positioning and virtual gamepads, including focus, confirmation, cancellation and blocked pointer input; implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/ui.hpp": {
+    "sha256": "7e876045929b8a83f9c7bfbc846d5a5bef11c9602da8548130414531ba80e6ac",
+    "reason": "Reviewed function declarations and a comment documenting the optional paused-menu refresh callback; no executable body is exempted. Menu and editor implementations remain subject to the normal diff gate. Paused real-game display-list replay requires a separate device check."
+  },
+  "profiles/mhp3rd/host/adhoc/client.hpp": {
+    "sha256": "e4d5852adef895bc3e10a4c005cc894a81eb07779d8c90ae804610bb0458735e",
+    "reason": "Reviewed license header comment only. The header declares types, enums, aggregate member defaults and the client interface; no executable body is exempted. Out-of-line implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/adhoc/discovery.hpp": {
+    "sha256": "9d2d3638d34e639bcbea82cdd94fe1632554176978e64ec5ffc1e66c3b965e5b",
+    "reason": "Reviewed license header comment only. The header documents the LAN discovery protocol and declares its port constant, aggregates and the Discovery interface; no executable body is exempted. Out-of-line implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/adhoc/server.hpp": {
+    "sha256": "2f8a19a43dd3409048d082584df0de6e0a268c4391157ba5c81a8039c2e7031f",
+    "reason": "Reviewed license header comment only. The header declares the server configuration and status aggregates and the Server interface; no executable body is exempted. Out-of-line implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/adhoc/session.hpp": {
+    "sha256": "ac79b740596caa7837bda631c59127f1345500b975309d959d978f3354de3453",
+    "reason": "Reviewed license header comment only. The header declares the session functions shared with the HLE layer; no executable body is exempted. Out-of-line implementations remain subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/debug/debug_tools.hpp": {
+    "sha256": "1dc65fe7bb951f1f690bc887da60147c4ba795c49726faba837dc2a0b8d430af",
+    "reason": "Reviewed encounter command/status function declarations only; no new executable body is exempted. Native console refusal/status contracts, synthetic encounter lifecycle tests and out-of-line implementations remain subject to the normal changed-line coverage gate. Existing HeldCheats fields/defaulted comparison are unchanged."
+  },
+  "profiles/mhp3rd/host/game/weapon_state.hpp": {
+    "sha256": "505a7e2ef362abdbd075c1722cd62cc088998f4a70b34e021da42319d17b7e7b",
+    "reason": "Reviewed existing identity types/defaulted comparisons and the new local-hunter lookup declaration only; no handwritten executable body is exempted. Actor ownership, ambiguity, loading and actual damage-source rejection are tested in the out-of-line implementations, which retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/input/adaptive_attack.hpp": {
+    "sha256": "ac011ca50366bba970696934b917d9702e1a1fdb72cefd80c901e595dec6ceaa",
+    "reason": "Reviewed enums, aggregate fields and method declarations only; no handwritten executable header body is exempted. Gesture timing, ownership, outputs, boundary and cancellation contracts are tested in out-of-line implementations subject to the normal diff gate. Live Long Sword availability, bounded transition parsing, window boundaries, cancellation, unknown fallback and real SDL/arrow rendering have synthetic regressions. Added only private Bow charge/Arc Shot state fields; native gesture and real SDL regressions cover upward charge preservation, owner isolation, guest-read delivery and result-screen cancellation."
+  },
+  "profiles/mhp3rd/host/input/touch_adaptive.hpp": {
+    "sha256": "53ddaa05dac8d0bb53103bcbd3d3341a1956e667ad9f6ae7cb6ade6df39a81fa",
+    "reason": "Reviewed independent layout aggregates, bounded FIFO state and method declarations only; no handwritten executable body is exempted. Ownership, gesture FIFO ordering, L preparation, repeat/reversal edges, cancellation, linked item geometry and resets are tested in out-of-line implementations subject to the normal diff gate. Live Long Sword availability, bounded transition parsing, window boundaries, cancellation, unknown fallback and real SDL/arrow rendering have synthetic regressions. Added only private Bow charge/Arc Shot state fields and per-element feedback method declarations; native gesture and real SDL regressions cover upward charge preservation, owner isolation, guest-read delivery and result-screen cancellation. Independent main/left fire-cap motion, idle/active arrows and return-to-centre have input and rendered regressions."
+  },
+  "profiles/mhp3rd/host/input/touch_geometry.hpp": {
+    "sha256": "ea94c51495fe24fbb7e904c4e500a51fb2b29a444c40c8de66922a86101f2ad0",
+    "reason": "Reviewed shared placement/area aggregates, constants and function declarations only; no handwritten executable body is exempted. Original Action/PSP geometry and independent Adaptive geometry use tested out-of-line implementations subject to the normal diff gate."
+  },
+  "profiles/mhp3rd/host/game/control_context.hpp": {
+    "sha256": "9a7b1c8070f75a661089a8b56758e775562019dfc5ea19ddbe9ef123c53c396b",
+    "reason": "Reviewed declarations, enums and aggregate defaults only; read-only context parsing and refresh implementations remain subject to the normal diff gate and synthetic guest-memory regressions."
+  },
+  "profiles/mhp3rd/host/ui/touch_icons_data.hpp": {
+    "sha256": "a12ca7e4f0cb76bdf67348bc6a8cb1693eddf56e9ef949694c970c0f42519e64",
+    "reason": "Reviewed generated declarations and constexpr geometry tables baked only from the original public SVG icon manifests; no executable function body is exempted. Deterministic regeneration and input validation are checked by the public asset suite; drawing code remains subject to the normal diff gate and renderer tests."
+  },
+  "profiles/mhp3rd/host/ui/controllers_screen.hpp": {
+    "sha256": "95384360d261fd72262b2045461788da0e63f53a92bc058856a6dd69a31668e7",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "profiles/mhp3rd/host/ui/save_screen.hpp": {
+    "sha256": "697198ad2975a5c791ad58404863fe0e06af177285b3b257cb78c0441e7433a7",
+    "reason": "Reviewed function declarations and comments only; no executable function body is exempted. Nested menu paths, navigation, context help and touch widget behavior are exercised in renderer/UI contracts; out-of-line implementations retain the normal diff gate."
+  },
+  "include/psprecomp/function_registration.hpp": {
+    "sha256": "0851bd35a8cbd9ad285ca9eb6efadef3127f24a8cdb2e2e5b62b3f349be9dbaa",
+    "reason": "Reviewed aliases, scope class declarations and deleted copy operations only; no executable body is exempted. Scope nesting, exception restoration, runtime isolation, null observers and original dispatch are exercised by function-registration tests; src/runtime.cpp remains subject to normal diff coverage."
+  },
+  "profiles/mhp3rd/host/game/damage_hook.hpp": {
+    "sha256": "97063815e4afae4892cb28a180cd0de491935b0712766087d0f8896607127c4b",
+    "reason": "Reviewed forward declaration and observer/frame/history function declarations only; no executable body is exempted. Production wrapper installation, original-call preservation, ownership filtering, disabled mode and interface cancellation have synthetic regressions; implementation coverage retains the normal diff gate."
+  },
+  "profiles/mhp3rd/host/game/damage_numbers.hpp": {
+    "sha256": "8c955ee6a1166715718adc1349414288bd523daab5f57a6d87dfdade6ca389ea",
+    "reason": "Reviewed constants, request/event structures and function/class declarations only; no executable body is exempted. Hit validation, damage accumulation, bounded history, expiry and camera projection are exercised in implementation and renderer tests subject to normal diff coverage."
+  },
+  "profiles/mhp3rd/host/game/monster_state.hpp": {
+    "sha256": "d943820df8938ba0a9ede5e4c304bd7007fac623950b8d4341cf51b1d26228da",
+    "reason": "Reviewed species/slot constants, snapshot aggregate defaults and reader/filter declarations only; no executable body is exempted. All species identities, early/late slots, ownership ranges, HP states, filtering and scene lifetimes have synthetic regressions in the measured implementations."
+  },
+  "profiles/mhp3rd/host/ui/combat_overlay.hpp": {
+    "sha256": "9b748b12e78971b6131a552e20ee04aaae1019a0f22200aa1166ea5fc5b90549",
+    "reason": "Reviewed function declarations and comments only; no executable body is exempted. Overlay rendering, menu choices, layout editing, scale, dragging, resets and closing are tested through real SDL/ImGui; executable implementation and inline layout geometry retain the normal diff gate."
+  }
+}

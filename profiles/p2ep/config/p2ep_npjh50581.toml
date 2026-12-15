@@ -1,0 +1,24 @@
+[game]
+name = "Persona 2: Eternal Punishment"
+disc_id = "NPJH-50581"
+save_id = "NPJH50581"
+import_save_ids = ["ULUS10584", "ULES01557", "NPJH50329", "ULJM05759"]
+region = "NTSC-J (P2-EP-PSP English Patch Supported)"
+ram_mb = 64
+sim_hz = 30
+skip_install_data = true
+
+[input]
+executable = "game/EBOOT.ELF"
+game_root = "game/PSP_GAME/USRDIR"
+
+[output]
+analysis_dir = "analysis"
+generated_dir = "generated"
+
+[known_quirks]
+# Reference notes from PPSSPP & sayucchin/P2-EP-PSP oracle:
+# - Original ISO ships encrypted UMD Install Data (~50% ISO size); disable/skip Install Data.
+# - Historical PPSSPP bug: transparent dialogue textboxes (fixed in PPSSPP 1.13 GU alpha/CLUT).
+# - Historical PPSSPP bug: Velvet Room crash when returning Personas.
+# - Simulation speed coupled to 30 FPS; lock logic at 30 Hz.

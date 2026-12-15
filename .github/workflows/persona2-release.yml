@@ -1,0 +1,107 @@
+name: Release Persona 2 Recompiler GUI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build static Persona2Recompiler.exe
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B out/recompiler-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPSPRECOMP_BUILD_TESTS=OFF \
+            -DPSPRECOMP_BUILD_RECOMPILER_GUI=ON
+          cmake --build out/recompiler-win --target Persona2Recompiler -j 4
+
+      - name: Verify launcher and edition detection
+        run: python profiles/p2_common/tests/test_release_launcher.py out/recompiler-win/bin/Persona2Recompiler.exe
+
+      - name: Package Release ZIP
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkgName = "Persona2-PSP-Recompiler-$tag-win64"
+          $stage = "release_stage\$pkgName"
+          New-Item -ItemType Directory -Path "$stage\source" -Force | Out-Null
+
+          git archive --format=zip -o "release_stage\src.zip" HEAD
+          Expand-Archive -Path "release_stage\src.zip" -DestinationPath "$stage\source" -Force
+          Remove-Item "release_stage\src.zip" -ErrorAction SilentlyContinue
+          Remove-Item "$stage\source\site\assets\alpha-video.mp4" -ErrorAction SilentlyContinue
+          Copy-Item "out\recompiler-win\bin\Persona2Recompiler.exe" "$stage\Persona2Recompiler.exe" -Force
+
+          @"
+          Persona 2 (PSP) - Windows PC Port Recompiler & Launcher ($tag)
+          ================================================================
+
+          No copyrighted game files are included in this release.
+          Supply your own legally obtained PSP UMD dump (.iso or plaintext EBOOT.ELF).
+
+          Quick Start:
+          1. Extract this entire folder somewhere permanent (e.g. C:\Games\Persona2-Recompiler\).
+          2. Double-click "Persona2Recompiler.exe".
+          3. Drag & drop your Persona 2 ISO into the window or click Browse.
+             Innocent Sin: ULUS-10584 (USA), ULES-01557 (Europe), ULJM-05759 or NPJH-50329 (Japan).
+             Eternal Punishment: ULJM-06081 or NPJH-50581 (Japan / compatible English translation).
+          4. Click "Prepare & Recompile" and wait for the native build to complete.
+          5. Use "Import PSP Saves" with the game closed, then click "Launch Game".
+             Press F1 in-game for display, frame generation, graphics, and audio settings.
+          6. See source\profiles\p2_common\README.md for the Innocent Sin undub setup.
+
+          Prerequisites Checked Automatically by the GUI:
+          - MSYS2 UCRT64 (gcc, cmake, ninja, ffmpeg, SDL3) -> Click "Tool Setup Help" inside the GUI
+            for the one-line pacman install command if any tool shows MISSING.
+          - pspdecrypt.exe (only required if your ISO's EBOOT.BIN is encrypted ~PSP).
+          - Optional shader tools on PATH: glslangValidator for Vulkan and additionally
+            spirv-cross and dxc for native Direct3D 12.
+          "@ | Set-Content -Path "$stage\README.txt" -Encoding Ascii
+
+          Compress-Archive -Path $stage -DestinationPath "$pkgName.zip" -CompressionLevel Optimal -Force
+
+          & profiles/p2_common/packaging/android/package_android_setup.ps1 `
+            -InspectorBuild out/recompiler-win `
+            -Output "Persona2-PSP-Android-Recompiler-$tag-win64.zip"
+
+          $notes = "profiles\p2_common\releases\$tag.md"
+          if (Test-Path -LiteralPath $notes) {
+            Copy-Item -LiteralPath $notes -Destination "release_stage\release-notes.md"
+          } else {
+            "Extract the Windows ZIP, launch Persona2Recompiler.exe, and select your own Persona 2 PSP ISO." |
+              Set-Content -Path "release_stage\release-notes.md"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Persona 2 (PSP) PC Port Recompiler ${{ github.ref_name }}"
+          body_path: release_stage/release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            Persona2-PSP-Recompiler-${{ github.ref_name }}-win64.zip
+            Persona2-PSP-Android-Recompiler-${{ github.ref_name }}-win64.zip
+            out/recompiler-win/bin/Persona2Recompiler.exe

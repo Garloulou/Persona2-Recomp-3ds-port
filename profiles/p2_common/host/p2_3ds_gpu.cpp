@@ -1,0 +1,958 @@
+#include "p2_3ds_gpu.hpp"
+
+#if defined(__3DS__)
+
+#include "p2_3ds_host.hpp"
+#include "p2_3ds_vshader_shbin.hpp"
+#include "p2_texture_decode.hpp"
+
+#include <3ds.h>
+#include <citro3d.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+namespace p2_psp {
+namespace {
+
+constexpr std::uint32_t kVertsPerFrame = 8192u;
+constexpr std::uint32_t kFrameSlots = 2u;
+constexpr std::size_t kMaxCtrTextures = 40u;
+constexpr std::size_t kMinVramHeadroomBytes = 256u * 1024u;
+
+constexpr u32 kDisplayTransferFlags =
+    GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+    GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+    GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+
+struct CtrVertex {
+    float x{};
+    float y{};
+    float z{};
+    float u{};
+    float v{};
+    std::uint32_t abgr{};
+};
+
+static_assert(sizeof(CtrVertex) == 24u);
+
+struct CachedCtrTex {
+    C3D_Tex tex{};
+    std::uint16_t orig_w{};
+    std::uint16_t orig_h{};
+    std::uint16_t hw_w{};
+    std::uint16_t hw_h{};
+    std::size_t byte_size{};
+    std::uint64_t last_used{};
+    bool valid{};
+};
+
+[[nodiscard]] std::uint32_t morton_8x8_offset(std::uint32_t x, std::uint32_t y) noexcept {
+    const std::uint32_t lx = x & 7u;
+    const std::uint32_t ly = y & 7u;
+    return (lx & 1u) | ((ly & 1u) << 1u) | ((lx & 2u) << 1u) |
+           ((ly & 2u) << 2u) | ((lx & 4u) << 2u) | ((ly & 4u) << 3u);
+}
+
+[[nodiscard]] GPU_BLENDEQUATION map_blend_eq(std::uint32_t eq) noexcept {
+    switch (eq) {
+    case 1u: return GPU_BLEND_SUBTRACT;
+    case 2u: return GPU_BLEND_REVERSE_SUBTRACT;
+    case 3u: return GPU_BLEND_MIN;
+    case 4u: return GPU_BLEND_MAX;
+    case 0u:
+    default: return GPU_BLEND_ADD;
+    }
+}
+
+[[nodiscard]] GPU_BLENDFACTOR map_blend_factor(std::uint32_t mode, bool is_src) noexcept {
+    switch (mode) {
+    case 0u: return is_src ? GPU_DST_COLOR : GPU_SRC_COLOR;
+    case 1u: return is_src ? GPU_ONE_MINUS_DST_COLOR : GPU_ONE_MINUS_SRC_COLOR;
+    case 2u: return GPU_SRC_ALPHA;
+    case 3u: return GPU_ONE_MINUS_SRC_ALPHA;
+    case 4u: return GPU_DST_ALPHA;
+    case 5u: return GPU_ONE_MINUS_DST_ALPHA;
+    case 6u:
+    case 8u: return GPU_ONE;
+    case 7u:
+    case 9u: return GPU_ZERO;
+    case 10u: return GPU_CONSTANT_COLOR;
+    default: return is_src ? GPU_ONE : GPU_ZERO;
+    }
+}
+
+[[nodiscard]] GPU_TESTFUNC map_test_func(std::uint32_t func) noexcept {
+    return static_cast<GPU_TESTFUNC>(func <= 7u ? func : 1u);
+}
+
+} // namespace
+
+struct CtrGpuBackend::Impl {
+    bool initialized{};
+    bool in_frame{};
+    C3D_RenderTarget *target{};
+    DVLB_s *dvlb{};
+    shaderProgram_s program{};
+    int uLoc_projection{-1};
+    int uLoc_uv_scale_off{-1};
+    C3D_Mtx ortho{};
+    CtrVertex *vbo{};
+    std::uint32_t verts_per_frame{kVertsPerFrame};
+    std::uint32_t frame_slot{};
+    std::uint32_t vbo_used{};
+    std::uint64_t prof_draws{};
+    std::uint64_t prof_skipped_target{};
+    std::uint64_t prof_tex_lookups{};
+    std::uint64_t prof_tex_misses{};
+    std::uint64_t prof_hash_ticks{};
+    std::uint64_t prof_dec_ticks{};
+    std::uint64_t prof_morton_ticks{};
+    std::uint64_t prof_draw_ticks{};
+    std::uint64_t prof_present_ticks{};
+    std::uint32_t prof_frames{};
+    std::uint32_t last_skipped_addr{};
+    alignas(4) std::array<u32, 256u> shbin_buf{};
+    C3D_Tex white_tex{};
+    bool white_tex_valid{};
+    std::unordered_map<std::uint64_t, CachedCtrTex> textures;
+    std::uint64_t serial{};
+    struct FrameTexMemo {
+        std::uint32_t address{};
+        std::uint32_t clut_address{};
+        std::uint16_t width{};
+        std::uint16_t height{};
+        std::uint16_t buffer_width{};
+        std::uint16_t clut_mask{};
+        gpu::TextureFormat format{};
+        std::uint8_t swizzled{};
+        std::uint8_t clut_format{};
+        std::uint8_t clut_shift{};
+        std::uint8_t clut_offset{};
+        std::uint64_t key{};
+    };
+    std::array<FrameTexMemo, 16u> frame_tex_memo{};
+    std::size_t frame_tex_memo_count{};
+    std::vector<std::uint32_t> raw_rgba;
+    std::vector<void *> pending_staging;
+    std::vector<CtrVertex> scratch_verts;
+    // State cache & triangle batching for consecutive identical-state 2D quads.
+    bool state_valid{};
+    std::uint32_t st_sx1{}, st_sy1{}, st_sx2{}, st_sy2{};
+    bool st_through{};
+    bool st_cull_en{};
+    bool st_cull_cw{};
+    const CachedCtrTex *st_tex{};
+    std::uint8_t st_mag{}, st_min{}, st_ws{}, st_wt{};
+    float st_su{}, st_sv{}, st_ou{}, st_ov{};
+    bool st_clear{};
+    std::uint8_t st_tfn{}, st_tcc{};
+    std::uint32_t st_clear_flags{};
+    bool st_dtest{}, st_dwrite{};
+    std::uint8_t st_dfunc{};
+    bool st_atest{};
+    std::uint8_t st_afunc{};
+    int st_aref{};
+    bool st_blend{};
+    std::uint8_t st_beq{}, st_bs{}, st_bd{};
+    std::uint32_t st_bfix{};
+    std::uint32_t batch_start{};
+    std::uint32_t batch_count{};
+    std::uint32_t fb_addr_a{0x04000000u};
+    std::uint32_t fb_addr_b{0x04088000u};
+    bool has_clear_cache{};
+    std::uint32_t last_clear_fb{};
+    std::uint32_t last_clear_flags{};
+    std::uint32_t last_clear_color{};
+    float last_clear_x0{}, last_clear_y0{}, last_clear_x1{}, last_clear_y1{};
+
+    bool is_display_target(std::uint32_t addr) const noexcept {
+        return addr == fb_addr_a || addr == fb_addr_b;
+    }
+
+    void flush_batch() {
+        if (batch_count > 0u) {
+            C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(batch_start), static_cast<int>(batch_count));
+            batch_count = 0u;
+        }
+    }
+
+    void setup_pipeline_state() {
+        C3D_BindProgram(&program);
+        C3D_AttrInfo *attr = C3D_GetAttrInfo();
+        AttrInfo_Init(attr);
+        AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);         // v0: position
+        AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);         // v1: texcoord
+        AttrInfo_AddLoader(attr, 2, GPU_UNSIGNED_BYTE, 4); // v2: abgr color
+
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, vbo, sizeof(CtrVertex), 3, 0x210);
+
+        C3D_DepthMap(true, -1.0f, 0.0f);
+        C3D_CullFace(GPU_CULL_NONE);
+        C3D_EarlyDepthTest(false, GPU_EARLYDEPTH_LEQUAL, 0);
+        C3D_FragOpMode(GPU_FRAGOPMODE_GL);
+        state_valid = false;
+        batch_start = 0u;
+        batch_count = 0u;
+    }
+
+    void free_pending_staging() {
+        for (void *p : pending_staging) {
+            if (p != nullptr) linearFree(p);
+        }
+        pending_staging.clear();
+    }
+
+    void ensure_frame() {
+        if (in_frame) return;
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        free_pending_staging();
+        C3D_FrameDrawOn(target);
+        setup_pipeline_state();
+        vbo_used = 0u;
+        in_frame = true;
+    }
+
+    void evict_textures_if_needed(std::size_t needed_bytes) {
+        while (!textures.empty() &&
+               (textures.size() >= kMaxCtrTextures || vramSpaceFree() < needed_bytes + kMinVramHeadroomBytes)) {
+            auto oldest = std::min_element(textures.begin(), textures.end(),
+                [](const auto &a, const auto &b) { return a.second.last_used < b.second.last_used; });
+            if (oldest == textures.end()) break;
+            if (oldest->second.valid) C3D_TexDelete(&oldest->second.tex);
+            textures.erase(oldest);
+        }
+    }
+
+    const CachedCtrTex *fetch_texture(const psprecomp::GuestMemory &memory, const gpu::TextureState &tex) {
+        if (!tex.enabled || tex.width == 0u || tex.height == 0u || tex.address == 0u) return nullptr;
+        ++prof_tex_lookups;
+        std::uint64_t key = 0u;
+        bool memo_hit = false;
+        for (std::size_t mi = 0; mi < frame_tex_memo_count; ++mi) {
+            const auto &m = frame_tex_memo[mi];
+            if (m.address == tex.address && m.clut_address == tex.clut_address &&
+                m.width == tex.width && m.height == tex.height && m.buffer_width == tex.buffer_width &&
+                m.format == tex.format && m.swizzled == (tex.swizzled ? 1u : 0u) &&
+                m.clut_format == tex.clut_format && m.clut_shift == tex.clut_shift &&
+                m.clut_mask == tex.clut_mask && m.clut_offset == tex.clut_offset) {
+                key = m.key;
+                memo_hit = true;
+                break;
+            }
+        }
+        if (!memo_hit) {
+            const u64 t0 = svcGetSystemTick();
+            key = gpu::texture_key(memory, tex);
+            prof_hash_ticks += (svcGetSystemTick() - t0);
+            if (frame_tex_memo_count < frame_tex_memo.size()) {
+                frame_tex_memo[frame_tex_memo_count++] = FrameTexMemo{
+                    tex.address, tex.clut_address, tex.width, tex.height,
+                    static_cast<std::uint16_t>(tex.buffer_width),
+                    static_cast<std::uint16_t>(tex.clut_mask), tex.format,
+                    static_cast<std::uint8_t>(tex.swizzled ? 1u : 0u),
+                    static_cast<std::uint8_t>(tex.clut_format),
+                    static_cast<std::uint8_t>(tex.clut_shift),
+                    static_cast<std::uint8_t>(tex.clut_offset), key};
+            }
+        }
+        ++serial;
+        if (auto it = textures.find(key); it != textures.end()) {
+            it->second.last_used = serial;
+            return &it->second;
+        }
+        ++prof_tex_misses;
+        const u64 t2 = svcGetSystemTick();
+        if (!gpu::decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
+        const u64 t3 = svcGetSystemTick();
+        prof_dec_ticks += (t3 - t2);
+
+        const std::uint16_t orig_w = tex.width;
+        const std::uint16_t orig_h = tex.height;
+        const std::uint16_t hw_w = std::max<std::uint16_t>(8u, orig_w);
+        const std::uint16_t hw_h = std::max<std::uint16_t>(8u, orig_h);
+        const std::size_t tex_bytes = static_cast<std::size_t>(hw_w) * hw_h * 4u;
+
+        evict_textures_if_needed(tex_bytes);
+
+        CachedCtrTex entry;
+        entry.orig_w = orig_w;
+        entry.orig_h = orig_h;
+        entry.hw_w = hw_w;
+        entry.hw_h = hw_h;
+        entry.byte_size = tex_bytes;
+        entry.last_used = serial;
+
+        const bool on_vram = vramSpaceFree() >= tex_bytes + kMinVramHeadroomBytes;
+        const bool ok = on_vram
+            ? C3D_TexInitVRAM(&entry.tex, hw_w, hw_h, GPU_RGBA8)
+            : C3D_TexInit(&entry.tex, hw_w, hw_h, GPU_RGBA8);
+        if (!ok) return nullptr;
+        entry.valid = true;
+
+        std::uint32_t *dst_buf = on_vram
+            ? static_cast<std::uint32_t *>(linearAlloc(tex_bytes))
+            : static_cast<std::uint32_t *>(entry.tex.data);
+        if (dst_buf == nullptr && on_vram && in_frame && !pending_staging.empty()) {
+            // Too many new VRAM textures uploaded in one frame: flush queued transfers & retry.
+            flush_batch();
+            if (vbo != nullptr && vbo_used > 0u) {
+                GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+            }
+            C3D_FrameEnd(0);
+            frame_slot = (frame_slot + 1u) % kFrameSlots;
+            in_frame = false;
+            ensure_frame();
+            dst_buf = static_cast<std::uint32_t *>(linearAlloc(tex_bytes));
+        }
+        if (dst_buf == nullptr) {
+            C3D_TexDelete(&entry.tex);
+            return nullptr;
+        }
+        const std::uint32_t tiles_x = hw_w >> 3u;
+        for (std::uint32_t y = 0; y < hw_h; ++y) {
+            const std::uint32_t flipped_psp_y = (hw_h - 1u - y) < orig_h ? (hw_h - 1u - y) : (orig_h - 1u);
+            const std::uint32_t *src_row = raw_rgba.data() + static_cast<std::size_t>(flipped_psp_y) * orig_w;
+            const std::uint32_t ty = y >> 3u;
+            for (std::uint32_t x = 0; x < hw_w; ++x) {
+                const std::uint32_t sx = x < orig_w ? x : (orig_w - 1u);
+                const std::uint32_t px = src_row[sx];
+                const std::uint32_t tile_idx = (ty * tiles_x + (x >> 3u)) * 64u + morton_8x8_offset(x, y);
+                // PICA200 GPU_RGBA8 byte order: [A, B, G, R] -> 0xRRGGBBAA on little-endian ARM.
+                dst_buf[tile_idx] = __builtin_bswap32(px);
+            }
+        }
+
+        if (on_vram) {
+            GSPGPU_FlushDataCache(dst_buf, static_cast<u32>(tex_bytes));
+            C3D_TexUpload(&entry.tex, dst_buf);
+            if (in_frame) {
+                // C3D_SyncTextureCopy defers GX_TextureCopy until C3D_FrameEnd when in_frame is true;
+                // keep staging alive until the next C3D_FrameBegin(C3D_FRAME_SYNCDRAW) completes.
+                pending_staging.push_back(dst_buf);
+            } else {
+                linearFree(dst_buf);
+            }
+        } else {
+            GSPGPU_FlushDataCache(entry.tex.data, static_cast<u32>(tex_bytes));
+        }
+        C3D_TexFlush(&entry.tex);
+        prof_morton_ticks += (svcGetSystemTick() - t3);
+
+        return &textures.emplace(key, entry).first->second;
+    }
+
+    void emit_vertices(GPU_Primitive_t prim, const CtrVertex *verts, std::uint32_t count) {
+        if (count == 0u || vbo == nullptr) return;
+        if (vbo_used + count > verts_per_frame) {
+            flush_batch();
+            GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+            C3D_FrameEnd(0);
+            frame_slot = (frame_slot + 1u) % kFrameSlots;
+            in_frame = false;
+            ensure_frame();
+            if (count > verts_per_frame) return;
+        }
+        const std::uint32_t base = frame_slot * verts_per_frame + vbo_used;
+        std::memcpy(vbo + base, verts, static_cast<std::size_t>(count) * sizeof(CtrVertex));
+        vbo_used += count;
+        if (prim == GPU_TRIANGLES) {
+            if (batch_count == 0u) {
+                batch_start = base;
+                batch_count = count;
+            } else if (batch_start + batch_count == base) {
+                batch_count += count;
+            } else {
+                flush_batch();
+                batch_start = base;
+                batch_count = count;
+            }
+        } else {
+            flush_batch();
+            C3D_DrawArrays(prim, static_cast<int>(base), static_cast<int>(count));
+        }
+    }
+};
+
+CtrGpuBackend::~CtrGpuBackend() {
+    shutdown();
+}
+
+bool CtrGpuBackend::active() const noexcept {
+    return impl_ != nullptr && impl_->initialized;
+}
+
+bool CtrGpuBackend::initialize() {
+    shutdown();
+    auto *impl = new Impl();
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE) && !C3D_Init(0x20000u)) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "[3ds-gpu] C3D_Init failed (lin_free=%luK)",
+            static_cast<unsigned long>(linearSpaceFree() / 1024u));
+        ctr_host_log(msg);
+        delete impl;
+        return false;
+    }
+    impl->target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH16);
+    if (impl->target == nullptr) {
+        impl->target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB565, GPU_RB_DEPTH16);
+    }
+    if (impl->target == nullptr) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "[3ds-gpu] RenderTarget failed (vram_free=%luK)",
+            static_cast<unsigned long>(vramSpaceFree() / 1024u));
+        ctr_host_log(msg);
+        C3D_Fini();
+        delete impl;
+        return false;
+    }
+    C3D_RenderTargetSetOutput(impl->target, GFX_TOP, GFX_LEFT, kDisplayTransferFlags);
+
+    if (p2_3ds_vshader_shbin_size > sizeof(impl->shbin_buf)) {
+        ctr_host_log("[3ds-gpu] vshader buffer too small");
+        C3D_RenderTargetDelete(impl->target);
+        C3D_Fini();
+        delete impl;
+        return false;
+    }
+    std::memcpy(impl->shbin_buf.data(), p2_3ds_vshader_shbin, p2_3ds_vshader_shbin_size);
+    impl->dvlb = DVLB_ParseFile(impl->shbin_buf.data(), static_cast<u32>(p2_3ds_vshader_shbin_size));
+    if (impl->dvlb == nullptr) {
+        ctr_host_log("[3ds-gpu] DVLB_ParseFile failed");
+        C3D_RenderTargetDelete(impl->target);
+        C3D_Fini();
+        delete impl;
+        return false;
+    }
+    shaderProgramInit(&impl->program);
+    shaderProgramSetVsh(&impl->program, &impl->dvlb->DVLE[0]);
+    impl->uLoc_projection = shaderInstanceGetUniformLocation(impl->program.vertexShader, "projection");
+    impl->uLoc_uv_scale_off = shaderInstanceGetUniformLocation(impl->program.vertexShader, "uvScaleOff");
+
+    for (std::uint32_t cap : std::array<std::uint32_t, 3>{kVertsPerFrame, 4096u, 2048u}) {
+        impl->vbo = static_cast<CtrVertex *>(linearAlloc(sizeof(CtrVertex) * cap * kFrameSlots));
+        if (impl->vbo != nullptr) {
+            impl->verts_per_frame = cap;
+            break;
+        }
+    }
+    if (impl->vbo == nullptr) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "[3ds-gpu] VBO linearAlloc failed (lin_free=%luK)",
+            static_cast<unsigned long>(linearSpaceFree() / 1024u));
+        ctr_host_log(msg);
+        shaderProgramFree(&impl->program);
+        DVLB_Free(impl->dvlb);
+        C3D_RenderTargetDelete(impl->target);
+        C3D_Fini();
+        delete impl;
+        return false;
+    }
+
+    if (C3D_TexInitVRAM(&impl->white_tex, 8, 8, GPU_RGBA8)) {
+        if (auto *st = static_cast<std::uint32_t *>(linearAlloc(64u * 4u))) {
+            impl->white_tex_valid = true;
+            std::fill_n(st, 64u, 0xFFFFFFFFu);
+            GSPGPU_FlushDataCache(st, 64u * 4u);
+            C3D_TexUpload(&impl->white_tex, st);
+            C3D_TexFlush(&impl->white_tex);
+            linearFree(st);
+        } else {
+            C3D_TexDelete(&impl->white_tex);
+        }
+    }
+
+    Mtx_OrthoTilt(&impl->ortho, 0.0f, 480.0f, 272.0f, 0.0f, 0.0f, 65535.0f, true);
+    impl->ortho.r[2].x = 0.0f;
+    impl->ortho.r[2].y = 0.0f;
+    impl->ortho.r[2].z = -1.0f / 65535.0f;
+    impl->ortho.r[2].w = 0.0f;
+
+    C3D_FrameBegin(0);
+    C3D_RenderTargetClear(impl->target, C3D_CLEAR_ALL, 0x000000FFu, 0u);
+    C3D_FrameEnd(0);
+
+    impl->initialized = true;
+    impl_ = impl;
+    return true;
+}
+
+void CtrGpuBackend::shutdown() {
+    if (impl_ == nullptr) return;
+    if (impl_->in_frame) {
+        if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {
+            GSPGPU_FlushDataCache(impl_->vbo + impl_->frame_slot * impl_->verts_per_frame,
+                impl_->vbo_used * sizeof(CtrVertex));
+        }
+        C3D_FrameEnd(0);
+        impl_->in_frame = false;
+    }
+    for (auto &[k, t] : impl_->textures) {
+        (void)k;
+        if (t.valid) C3D_TexDelete(&t.tex);
+    }
+    impl_->textures.clear();
+    if (impl_->white_tex_valid) C3D_TexDelete(&impl_->white_tex);
+    impl_->free_pending_staging();
+    if (impl_->vbo != nullptr) linearFree(impl_->vbo);
+    shaderProgramFree(&impl_->program);
+    if (impl_->dvlb != nullptr) DVLB_Free(impl_->dvlb);
+    if (impl_->target != nullptr) C3D_RenderTargetDelete(impl_->target);
+    if (impl_->initialized) C3D_Fini();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &memory, const gpu::BlockTransfer &transfer) {
+    if (impl_ != nullptr) impl_->frame_tex_memo_count = 0u;
+    if (transfer.width == 0u || transfer.height == 0u || transfer.bytes_per_pixel == 0u) return;
+    const std::uint32_t bpp = transfer.bytes_per_pixel;
+    for (std::uint32_t y = 0; y < transfer.height; ++y) {
+        const std::uint32_t src_addr = transfer.source +
+            ((transfer.source_y + y) * transfer.source_stride + transfer.source_x) * bpp;
+        const std::uint32_t dst_addr = transfer.destination +
+            ((transfer.destination_y + y) * transfer.destination_stride + transfer.destination_x) * bpp;
+        const std::size_t row_bytes = static_cast<std::size_t>(transfer.width) * bpp;
+        if (!memory.contains(src_addr, row_bytes) || !memory.contains(dst_addr, row_bytes)) continue;
+        const std::uint8_t *src = memory.raw_pointer(src_addr, row_bytes);
+        std::uint8_t *dst = memory.raw_pointer(dst_addr, row_bytes);
+        if (src != nullptr && dst != nullptr) {
+            std::memmove(dst, src, row_bytes);
+        } else {
+            for (std::uint32_t i = 0; i < row_bytes; ++i) memory.store8(dst_addr + i, memory.load8(src_addr + i));
+        }
+    }
+}
+
+void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCall &call) {
+    if (impl_ == nullptr || !impl_->initialized || call.vertices.empty() || call.target.color_address == 0u) return;
+    if (!impl_->is_display_target(call.target.color_address)) {
+        ++impl_->prof_skipped_target;
+        impl_->last_skipped_addr = call.target.color_address;
+        return;
+    }
+    const u64 td0 = svcGetSystemTick();
+    ++impl_->prof_draws;
+
+    impl_->ensure_frame();
+
+    // Deduplicate identical consecutive full-screen/rect clears on the same target.
+    if (call.clear_mode && call.primitive == gpu::PrimitiveType::Sprites && call.vertices.size() == 2u) {
+        const auto &v0 = call.vertices[0];
+        const auto &v1 = call.vertices[1];
+        if (impl_->has_clear_cache && impl_->last_clear_fb == call.target.color_address &&
+            impl_->last_clear_flags == call.clear_flags && impl_->last_clear_color == v1.color &&
+            impl_->last_clear_x0 == v0.position[0] && impl_->last_clear_y0 == v0.position[1] &&
+            impl_->last_clear_x1 == v1.position[0] && impl_->last_clear_y1 == v1.position[1]) {
+            return;
+        }
+        impl_->has_clear_cache = true;
+        impl_->last_clear_fb = call.target.color_address;
+        impl_->last_clear_flags = call.clear_flags;
+        impl_->last_clear_color = v1.color;
+        impl_->last_clear_x0 = v0.position[0];
+        impl_->last_clear_y0 = v0.position[1];
+        impl_->last_clear_x1 = v1.position[0];
+        impl_->last_clear_y1 = v1.position[1];
+    } else {
+        impl_->has_clear_cache = false;
+    }
+
+    // Scissor setup.
+    const std::uint32_t sx1 = call.viewport.scissor_x1;
+    const std::uint32_t sy1 = call.viewport.scissor_y1;
+    const std::uint32_t sx2 = std::min<std::uint32_t>(call.viewport.scissor_x2, 479u);
+    const std::uint32_t sy2 = std::min<std::uint32_t>(call.viewport.scissor_y2, 271u);
+    if (sx2 < sx1 || sy2 < sy1) return;
+
+    const CachedCtrTex *tex = (!call.clear_mode && call.texture.enabled) ? impl_->fetch_texture(memory, call.texture) : nullptr;
+    const std::uint8_t want_mag = (tex != nullptr && call.texture.mag_filter) ? 1u : 0u;
+    const std::uint8_t want_min = (tex != nullptr && (call.texture.min_filter & 1u)) ? 1u : 0u;
+    const std::uint8_t want_ws = (tex != nullptr && call.texture.wrap_s == 1u) ? 1u : 0u;
+    const std::uint8_t want_wt = (tex != nullptr && call.texture.wrap_t == 1u) ? 1u : 0u;
+
+    float want_su = 1.0f, want_sv = 1.0f, want_ou = 0.0f, want_ov = 0.0f;
+    if (call.through && tex != nullptr) {
+        want_su = 1.0f / static_cast<float>(tex->hw_w);
+        want_sv = 1.0f / static_cast<float>(tex->hw_h);
+        want_ov = 1.0f - static_cast<float>(tex->orig_h) / static_cast<float>(tex->hw_h);
+    } else if (!call.through) {
+        want_su = call.texture.scale_u;
+        want_sv = call.texture.scale_v;
+        want_ou = call.texture.offset_u;
+        want_ov = call.texture.offset_v;
+    }
+
+    const std::uint8_t want_tfn = static_cast<std::uint8_t>(call.texture.function);
+    const std::uint8_t want_tcc = call.texture.alpha_from_texture ? 1u : 0u;
+    const int want_aref = static_cast<int>(call.alpha_test.reference & call.alpha_test.mask);
+    const std::uint32_t want_bfix = (!call.clear_mode && call.blend.enabled &&
+        (call.blend.source_factor == 10u || call.blend.destination_factor == 10u))
+        ? ((call.blend.source_factor == 10u) ? call.blend.fixed_source : call.blend.fixed_destination)
+        : 0u;
+
+    const bool scissor_changed = !impl_->state_valid ||
+        impl_->st_sx1 != sx1 || impl_->st_sy1 != sy1 || impl_->st_sx2 != sx2 || impl_->st_sy2 != sy2;
+    const bool mtx_changed = !impl_->state_valid || !call.through || !impl_->st_through ||
+        impl_->st_cull_en != call.culling_enabled || impl_->st_cull_cw != call.cull_clockwise;
+    const bool tex_changed = !impl_->state_valid || impl_->st_tex != tex ||
+        (tex != nullptr && (impl_->st_mag != want_mag || impl_->st_min != want_min ||
+            impl_->st_ws != want_ws || impl_->st_wt != want_wt));
+    const bool uv_changed = !impl_->state_valid || impl_->st_su != want_su || impl_->st_sv != want_sv ||
+        impl_->st_ou != want_ou || impl_->st_ov != want_ov;
+    const bool env_changed = !impl_->state_valid || impl_->st_clear != call.clear_mode ||
+        (impl_->st_tex == nullptr) != (tex == nullptr) ||
+        (!call.clear_mode && tex != nullptr && (impl_->st_tfn != want_tfn || impl_->st_tcc != want_tcc));
+    const bool frag_changed = !impl_->state_valid || impl_->st_clear != call.clear_mode ||
+        (call.clear_mode ? (impl_->st_clear_flags != call.clear_flags)
+            : (impl_->st_dtest != call.depth.test_enabled || impl_->st_dwrite != call.depth.write_enabled ||
+               impl_->st_dfunc != call.depth.function || impl_->st_atest != call.alpha_test.enabled ||
+               impl_->st_afunc != call.alpha_test.function || impl_->st_aref != want_aref ||
+               impl_->st_blend != call.blend.enabled ||
+               (call.blend.enabled && (impl_->st_beq != call.blend.equation ||
+                   impl_->st_bs != call.blend.source_factor || impl_->st_bd != call.blend.destination_factor ||
+                   impl_->st_bfix != want_bfix))));
+
+    if (scissor_changed || mtx_changed || tex_changed || uv_changed || env_changed || frag_changed) {
+        impl_->flush_batch();
+    }
+
+    if (scissor_changed) {
+        if (sx1 == 0u && sy1 == 0u && sx2 >= 479u && sy2 >= 271u) {
+            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        } else {
+            const u32 left = static_cast<u32>(std::clamp<int>(static_cast<int>(std::floor((272.0f - (sy2 + 1u)) * 240.0f / 272.0f)), 0, 240));
+            const u32 right = static_cast<u32>(std::clamp<int>(static_cast<int>(std::ceil((272.0f - sy1) * 240.0f / 272.0f)), 0, 240));
+            const u32 top = static_cast<u32>(std::clamp<int>(static_cast<int>(std::floor(sx1 * 400.0f / 480.0f)), 0, 400));
+            const u32 bot = static_cast<u32>(std::clamp<int>(static_cast<int>(std::ceil((sx2 + 1u) * 400.0f / 480.0f)), 0, 400));
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, left, top, right, bot);
+        }
+        impl_->st_sx1 = sx1; impl_->st_sy1 = sy1; impl_->st_sx2 = sx2; impl_->st_sy2 = sy2;
+    }
+
+    auto mul4 = [](const std::array<float, 16> &a, const std::array<float, 16> &b) {
+        std::array<float, 16> out{};
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                out[c * 4 + r] = a[0 * 4 + r] * b[c * 4 + 0] + a[1 * 4 + r] * b[c * 4 + 1] +
+                    a[2 * 4 + r] * b[c * 4 + 2] + a[3 * 4 + r] * b[c * 4 + 3];
+            }
+        }
+        return out;
+    };
+
+    if (mtx_changed) {
+        if (call.through) {
+            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, impl_->uLoc_projection, &impl_->ortho);
+            C3D_CullFace(GPU_CULL_NONE);
+        } else {
+            const std::array<float, 16> mvp = mul4(call.projection, mul4(call.view, call.world));
+            std::array<float, 16> vp{};
+            vp[0 * 4 + 0] = call.viewport.x_scale;
+            vp[3 * 4 + 0] = call.viewport.x_offset - call.viewport.offset_x;
+            vp[1 * 4 + 1] = call.viewport.y_scale;
+            vp[3 * 4 + 1] = call.viewport.y_offset - call.viewport.offset_y;
+            vp[2 * 4 + 2] = call.viewport.z_scale;
+            vp[3 * 4 + 2] = call.viewport.z_offset;
+            vp[3 * 4 + 3] = 1.0f;
+            const std::array<float, 16> psp_clip = mul4(vp, mvp);
+            C3D_Mtx psp_mtx{};
+            for (int r = 0; r < 4; ++r) {
+                psp_mtx.r[r] = FVec4_New(
+                    psp_clip[0 * 4 + r], psp_clip[1 * 4 + r], psp_clip[2 * 4 + r], psp_clip[3 * 4 + r]);
+            }
+            C3D_Mtx combined{};
+            Mtx_Multiply(&combined, &impl_->ortho, &psp_mtx);
+            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, impl_->uLoc_projection, &combined);
+            if (call.culling_enabled) {
+                C3D_CullFace(call.cull_clockwise ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+            } else {
+                C3D_CullFace(GPU_CULL_NONE);
+            }
+        }
+        impl_->st_through = call.through;
+        impl_->st_cull_en = call.culling_enabled;
+        impl_->st_cull_cw = call.cull_clockwise;
+    }
+
+    if (tex_changed) {
+        if (tex != nullptr && tex->valid) {
+            C3D_TexSetFilter(const_cast<C3D_Tex *>(&tex->tex),
+                want_mag ? GPU_LINEAR : GPU_NEAREST,
+                want_min ? GPU_LINEAR : GPU_NEAREST);
+            C3D_TexSetWrap(const_cast<C3D_Tex *>(&tex->tex),
+                want_ws ? GPU_CLAMP_TO_EDGE : GPU_REPEAT,
+                want_wt ? GPU_CLAMP_TO_EDGE : GPU_REPEAT);
+            C3D_TexBind(0, const_cast<C3D_Tex *>(&tex->tex));
+        } else if (impl_->white_tex_valid) {
+            C3D_TexBind(0, &impl_->white_tex);
+        }
+        impl_->st_tex = tex;
+        impl_->st_mag = want_mag; impl_->st_min = want_min;
+        impl_->st_ws = want_ws; impl_->st_wt = want_wt;
+    }
+
+    if (uv_changed) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_uv_scale_off, want_su, want_sv, want_ou, want_ov);
+        impl_->st_su = want_su; impl_->st_sv = want_sv; impl_->st_ou = want_ou; impl_->st_ov = want_ov;
+    }
+
+    if (env_changed) {
+        C3D_TexEnv *env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        if (call.clear_mode || tex == nullptr) {
+            C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        } else {
+            const bool tcc = call.texture.alpha_from_texture;
+            switch (call.texture.function) {
+            case 1u:
+                if (tcc) {
+                    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_TEXTURE0);
+                    C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+                    C3D_TexEnvFunc(env, C3D_RGB, GPU_INTERPOLATE);
+                } else {
+                    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+                }
+                C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                break;
+            case 2u:
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD);
+                if (tcc) {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+                } else {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                }
+                break;
+            case 3u:
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+                C3D_TexEnvSrc(env, C3D_Alpha, tcc ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                break;
+            case 0u:
+            default:
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+                if (tcc) {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+                } else {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                }
+                break;
+            }
+        }
+        impl_->st_tfn = want_tfn;
+        impl_->st_tcc = want_tcc;
+    }
+
+    if (frag_changed) {
+        if (call.clear_mode) {
+            const u32 mask =
+                (((call.clear_flags & 1u) != 0u) ? (GPU_WRITE_RED | GPU_WRITE_GREEN | GPU_WRITE_BLUE) : 0u) |
+                (((call.clear_flags & 2u) != 0u) ? GPU_WRITE_ALPHA : 0u) |
+                (((call.clear_flags & 4u) != 0u) ? GPU_WRITE_DEPTH : 0u);
+            C3D_DepthTest(true, GPU_ALWAYS, static_cast<GPU_WRITEMASK>(mask));
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        } else {
+            const u32 mask = GPU_WRITE_COLOR | (call.depth.write_enabled ? GPU_WRITE_DEPTH : 0u);
+            C3D_DepthTest(call.depth.test_enabled, map_test_func(call.depth.function), static_cast<GPU_WRITEMASK>(mask));
+            C3D_AlphaTest(call.alpha_test.enabled, map_test_func(call.alpha_test.function), want_aref);
+            if (call.blend.enabled) {
+                if (call.blend.source_factor == 10u || call.blend.destination_factor == 10u) {
+                    C3D_BlendingColor(__builtin_bswap32(want_bfix | 0xFF000000u));
+                }
+                C3D_AlphaBlend(map_blend_eq(call.blend.equation), GPU_BLEND_ADD,
+                    map_blend_factor(call.blend.source_factor, true),
+                    map_blend_factor(call.blend.destination_factor, false),
+                    GPU_ZERO, GPU_ONE);
+            } else {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+            }
+        }
+        impl_->st_clear = call.clear_mode;
+        impl_->st_clear_flags = call.clear_flags;
+        impl_->st_dtest = call.depth.test_enabled;
+        impl_->st_dwrite = call.depth.write_enabled;
+        impl_->st_dfunc = static_cast<std::uint8_t>(call.depth.function);
+        impl_->st_atest = call.alpha_test.enabled;
+        impl_->st_afunc = static_cast<std::uint8_t>(call.alpha_test.function);
+        impl_->st_aref = want_aref;
+        impl_->st_blend = call.blend.enabled;
+        impl_->st_beq = static_cast<std::uint8_t>(call.blend.equation);
+        impl_->st_bs = static_cast<std::uint8_t>(call.blend.source_factor);
+        impl_->st_bd = static_cast<std::uint8_t>(call.blend.destination_factor);
+        impl_->st_bfix = want_bfix;
+    }
+    impl_->state_valid = true;
+
+    const std::size_t count = call.indices.empty() ? call.vertices.size() : call.indices.size();
+    const auto make_vert = [&](std::size_t idx) -> CtrVertex {
+        const std::size_t vi = call.indices.empty() ? idx : call.indices[idx];
+        const gpu::Vertex &s = call.vertices[std::min(vi, call.vertices.size() - 1u)];
+        const std::uint32_t col = (call.has_vertex_color || call.clear_mode) ? s.color : call.material_color;
+        return CtrVertex{s.position[0], s.position[1], s.position[2], s.texcoord[0], s.texcoord[1], col};
+    };
+
+    impl_->scratch_verts.clear();
+    switch (call.primitive) {
+    case gpu::PrimitiveType::TriangleStrip:
+        if (count == 4u && (call.through || !call.culling_enabled)) {
+            const CtrVertex v0 = make_vert(0u);
+            const CtrVertex v1 = make_vert(1u);
+            const CtrVertex v2 = make_vert(2u);
+            const CtrVertex v3 = make_vert(3u);
+            const CtrVertex quad[6] = {v0, v1, v2, v2, v1, v3};
+            impl_->emit_vertices(GPU_TRIANGLES, quad, 6u);
+            break;
+        }
+        [[fallthrough]];
+    case gpu::PrimitiveType::Triangles:
+    case gpu::PrimitiveType::TriangleFan: {
+        impl_->scratch_verts.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) impl_->scratch_verts.push_back(make_vert(i));
+        const GPU_Primitive_t prim = call.primitive == gpu::PrimitiveType::Triangles ? GPU_TRIANGLES
+            : call.primitive == gpu::PrimitiveType::TriangleStrip ? GPU_TRIANGLE_STRIP
+            : GPU_TRIANGLE_FAN;
+        impl_->emit_vertices(prim, impl_->scratch_verts.data(), static_cast<std::uint32_t>(impl_->scratch_verts.size()));
+        break;
+    }
+    case gpu::PrimitiveType::Sprites: {
+        impl_->scratch_verts.reserve((count / 2u) * 6u);
+        for (std::size_t i = 0; i + 1u < count; i += 2u) {
+            const CtrVertex a = make_vert(i);
+            const CtrVertex b = make_vert(i + 1u);
+            const CtrVertex tl{a.x, a.y, b.z, a.u, a.v, b.abgr};
+            const CtrVertex tr{b.x, a.y, b.z, b.u, a.v, b.abgr};
+            const CtrVertex bl{a.x, b.y, b.z, a.u, b.v, b.abgr};
+            const CtrVertex br{b.x, b.y, b.z, b.u, b.v, b.abgr};
+            impl_->scratch_verts.push_back(tl);
+            impl_->scratch_verts.push_back(tr);
+            impl_->scratch_verts.push_back(bl);
+            impl_->scratch_verts.push_back(tr);
+            impl_->scratch_verts.push_back(br);
+            impl_->scratch_verts.push_back(bl);
+        }
+        impl_->emit_vertices(GPU_TRIANGLES, impl_->scratch_verts.data(),
+            static_cast<std::uint32_t>(impl_->scratch_verts.size()));
+        break;
+    }
+    case gpu::PrimitiveType::Lines:
+    case gpu::PrimitiveType::LineStrip: {
+        const std::size_t step = (call.primitive == gpu::PrimitiveType::Lines) ? 2u : 1u;
+        impl_->scratch_verts.reserve(count * 6u);
+        for (std::size_t i = 0; i + 1u < count; i += step) {
+            const CtrVertex a = make_vert(i);
+            const CtrVertex b = make_vert(i + 1u);
+            const float dx = b.x - a.x;
+            const float dy = b.y - a.y;
+            const float len = std::sqrt(dx * dx + dy * dy);
+            const float nx = len > 1e-4f ? (-dy / len) * 0.6f : 0.6f;
+            const float ny = len > 1e-4f ? (dx / len) * 0.6f : 0.0f;
+            const CtrVertex p0{a.x - nx, a.y - ny, a.z, a.u, a.v, a.abgr};
+            const CtrVertex p1{a.x + nx, a.y + ny, a.z, a.u, a.v, a.abgr};
+            const CtrVertex p2{b.x - nx, b.y - ny, b.z, b.u, b.v, b.abgr};
+            const CtrVertex p3{b.x + nx, b.y + ny, b.z, b.u, b.v, b.abgr};
+            impl_->scratch_verts.push_back(p0);
+            impl_->scratch_verts.push_back(p1);
+            impl_->scratch_verts.push_back(p2);
+            impl_->scratch_verts.push_back(p1);
+            impl_->scratch_verts.push_back(p3);
+            impl_->scratch_verts.push_back(p2);
+        }
+        impl_->emit_vertices(GPU_TRIANGLES, impl_->scratch_verts.data(),
+            static_cast<std::uint32_t>(impl_->scratch_verts.size()));
+        break;
+    }
+    default:
+        break;
+    }
+    impl_->prof_draw_ticks += (svcGetSystemTick() - td0);
+}
+
+void CtrGpuBackend::present(std::uint32_t fb_addr) {
+    if (impl_ == nullptr || !impl_->initialized) return;
+    if (fb_addr != 0u && !impl_->is_display_target(fb_addr)) {
+        // Track alternating display framebuffers if different from default 0x04000000 / 0x04088000.
+        impl_->fb_addr_b = fb_addr;
+    }
+    const u64 tp0 = svcGetSystemTick();
+    impl_->frame_tex_memo_count = 0u;
+    if (impl_->in_frame) {
+        impl_->flush_batch();
+        if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {
+            GSPGPU_FlushDataCache(impl_->vbo + impl_->frame_slot * impl_->verts_per_frame,
+                impl_->vbo_used * sizeof(CtrVertex));
+        }
+        C3D_FrameEnd(0);
+        impl_->frame_slot = (impl_->frame_slot + 1u) % kFrameSlots;
+        impl_->in_frame = false;
+    }
+    impl_->prof_present_ticks += (svcGetSystemTick() - tp0);
+    if ((++impl_->prof_frames % 60u) == 0u && impl_->prof_frames <= 780u) {
+        static const bool s_diag = []() {
+            if (std::FILE *t = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) { std::fclose(t); return true; }
+            return false;
+        }();
+        if (s_diag) {
+            constexpr double kTicksPerMs = 268111.856; // SYSCLOCK_ARM11 / 1000
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "[gpu-prof] f=%lu draws=%llu skip=%llu(0x%08lX) tex=%llu miss=%llu hash=%.1fms dec=%.1fms mort=%.1fms draw=%.1fms pres=%.1fms",
+                static_cast<unsigned long>(impl_->prof_frames),
+                static_cast<unsigned long long>(impl_->prof_draws),
+                static_cast<unsigned long long>(impl_->prof_skipped_target),
+                static_cast<unsigned long>(impl_->last_skipped_addr),
+                static_cast<unsigned long long>(impl_->prof_tex_lookups),
+                static_cast<unsigned long long>(impl_->prof_tex_misses),
+                impl_->prof_hash_ticks / kTicksPerMs,
+                impl_->prof_dec_ticks / kTicksPerMs,
+                impl_->prof_morton_ticks / kTicksPerMs,
+                impl_->prof_draw_ticks / kTicksPerMs,
+                impl_->prof_present_ticks / kTicksPerMs);
+            ctr_host_log(buf);
+        }
+        impl_->prof_draws = 0u;
+        impl_->prof_skipped_target = 0u;
+        impl_->prof_tex_lookups = 0u;
+        impl_->prof_tex_misses = 0u;
+        impl_->prof_hash_ticks = 0u;
+        impl_->prof_dec_ticks = 0u;
+        impl_->prof_morton_ticks = 0u;
+        impl_->prof_draw_ticks = 0u;
+        impl_->prof_present_ticks = 0u;
+    }
+}
+
+} // namespace p2_psp
+
+#else
+
+namespace p2_psp {
+struct CtrGpuBackend::Impl {};
+CtrGpuBackend::~CtrGpuBackend() = default;
+bool CtrGpuBackend::active() const noexcept { return false; }
+bool CtrGpuBackend::initialize() { return false; }
+void CtrGpuBackend::shutdown() {}
+void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &, const gpu::BlockTransfer &) {}
+void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &, const gpu::DrawCall &) {}
+void CtrGpuBackend::present(std::uint32_t) {}
+} // namespace p2_psp
+
+#endif

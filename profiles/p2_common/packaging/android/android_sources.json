@@ -1,0 +1,91 @@
+{
+  "jdk": {
+    "url": "https://aka.ms/download-jdk/microsoft-jdk-21.0.7-windows-x64.zip",
+    "sha256": "3666844f620635cf07315c9c8fa423655b91f2bde4aa079b3a33d09f6b05f285"
+  },
+  "commandlinetools": {
+    "url": "https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip",
+    "sha256": "98b565cb657b012dae6794cefc0f66ae1efb4690c699b78a614b4a6a3505b003"
+  },
+  "ffmpeg": {
+    "tag": "n7.1.5",
+    "url": "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.5.tar.gz",
+    "sha256": "e3963a50831c985933e1a625ed566ec4c7adb5c012c34fa9f84438e1d61bdacc"
+  },
+  "sdl_aar": {
+    "tag": "3.4.16",
+    "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.aar",
+    "sha256": "03710fc7b49cc070551446841a843840fabf2aaaaa3043cd5739292a55e4e61c"
+  },
+  "sdl_src": {
+    "tag": "3.4.16",
+    "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.tar.gz",
+    "sha256": "7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68"
+  },
+  "msys_packages": [
+    {
+      "file": "bash-5.3.20-3-x86_64.pkg.tar.zst",
+      "sha256": "e7045fbbf82deb2551acd8386e1163236107c35952f0659bdbe4f5222269cd83"
+    },
+    {
+      "file": "coreutils-9.0-1-x86_64.pkg.tar.zst",
+      "sha256": "5f7a90dcd42b9c01f254c87312e731344d84c46be495ac0432d674dab3ba2442"
+    },
+    {
+      "file": "diffutils-3.12-1-x86_64.pkg.tar.zst",
+      "sha256": "7902c8ce3d4dd69a0f5e98dc9d5c83c17b23314ba486169db57ef6e2835ce3b6"
+    },
+    {
+      "file": "gawk-5.4.2-1-x86_64.pkg.tar.zst",
+      "sha256": "50d9bac1ff74bdbe2449006f38b6e06a211007287104cf18133394510b0341ee"
+    },
+    {
+      "file": "gcc-libs-16.2.0-1-x86_64.pkg.tar.zst",
+      "sha256": "50e1bbbb1b4186ba1ed8c08cdbb5c0a8c2343e4b5747bace24273e26fb148471"
+    },
+    {
+      "file": "gmp-6.3.0-2-x86_64.pkg.tar.zst",
+      "sha256": "f84536138e618d47a1df2da83916cfebbd449f159ffad52f994a71060a41cf34"
+    },
+    {
+      "file": "grep-1~3.12-1-x86_64.pkg.tar.zst",
+      "sha256": "f7e7967b01b283a394834b10e8bb52b04b0839bc38ae7b4e908a1617cbe25bc7"
+    },
+    {
+      "file": "libiconv-1.19.1-1-x86_64.pkg.tar.zst",
+      "sha256": "74efd2897aab2c68e465c6554e615d40c3c83d2e0a51a87309851030ca794cb9"
+    },
+    {
+      "file": "libintl-0.22.5-1-x86_64.pkg.tar.zst",
+      "sha256": "336d66b9d95cf9c1804958f8e260762a3e83bf158ed5981f783bc772a31073cf"
+    },
+    {
+      "file": "libpcre2_8-10.49-1-x86_64.pkg.tar.zst",
+      "sha256": "2de42bf4656e3952a72809663e85899be76c7020e016687055ac0acd05145a3b"
+    },
+    {
+      "file": "libreadline-8.3.006-2-x86_64.pkg.tar.zst",
+      "sha256": "e6c44cca4dcfd3821a4bcfca36bfef244af184e6963076bfcb15727001bfe8d2"
+    },
+    {
+      "file": "make-4.4.1-3-x86_64.pkg.tar.zst",
+      "sha256": "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d"
+    },
+    {
+      "file": "mpfr-4.2.2-1-x86_64.pkg.tar.zst",
+      "sha256": "8f1b6c17c53e00494a488e03dfdf8fc742027ed03a5bd7b1b3a6a33f595a7498"
+    },
+    {
+      "file": "msys2-runtime-3.6.12-1-x86_64.pkg.tar.zst",
+      "sha256": "c0dbaa624e29be6d08cf5c65609dca6c749431109e4572bf446a3ca9b4c4fd7c"
+    },
+    {
+      "file": "ncurses-6.6-2-x86_64.pkg.tar.zst",
+      "sha256": "828c92f09b17f00d3b49362fcfa4affa58e5e50e238f290ea36eb7a690da3acb"
+    },
+    {
+      "file": "sed-4.10-1-x86_64.pkg.tar.zst",
+      "sha256": "8f3403c0e52dd8deb91ef0700075e190cfcd020d25913f7bffc36b61ad53da33"
+    }
+  ]
+}

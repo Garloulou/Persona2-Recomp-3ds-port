@@ -1,0 +1,36 @@
+{
+  "pspdecrypt": {
+    "url": "https://github.com/John-K/pspdecrypt/releases/download/1.0/pspdecrypt-1.0-windows.zip",
+    "sha256": "b915e4ce30f4e0309c71b7044584a466be17a181f889f40bcc7f6fd82ba2d045"
+  },
+  "dxc": {
+    "url": "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip",
+    "sha256": "9ad895a6b039e3a8f8c22a1009f866800b840a74b50db9218d13319e215ea8a4"
+  },
+  "xdelta": {
+    "url": "https://github.com/jmacd/xdelta/releases/download/v3.2.2/xdelta3-3.2.2-windows-x86_64.zip",
+    "sha256": "d48f7651d86b78fdca397057b46601f89131f37219675df736db70af44ec3379"
+  },
+  "zstd": {
+    "url": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip",
+    "sha256": "acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9"
+  },
+  "undub": {
+    "url": "https://raw.githubusercontent.com/RetroAchievements/RAPatches/main/PlayStation%20Portable/Undub/3737-SMTPersona2IS-Undub.7z",
+    "sha256": "a1b165753dfd7881df316dd0b4005276fe79b983b27ddafe1f614bf4f35833ea"
+  },
+  "is_french": {
+    "url": "https://github.com/Grimoire-du-Coeur/P2-IS-FR-PSP/releases/download/v0.3.4-beta/P2IS_FR_Beta_v.0.3.4.xdelta",
+    "sha256": "ca20e7c924262eaa779c039f791be9ee34d4a46762fd6d01ba0ba62791efeab1"
+  },
+  "ep_english": {
+    "url": "https://raw.githubusercontent.com/sayucchin/P2-EP-PSP/f61f75b60968f3dad47fc77983d51f99034f2858/p2ep_en_v1.0.zip",
+    "sha256": "564a15e30f1a10ae99c00600b886064f5a210effac010aa3a3746900602397ae"
+  },
+  "ep_hd": {
+    "mega_id": "ndgwUYjS",
+    "mega_key": "30dJKpDToFQu9HX_8BkVhcqERyoK1EdLw58a8D-Jd8o",
+    "size": 221852348,
+    "sha256": "dd6616591ebcb9b3b2968438f40f75773bd086f4807f2648685e7154318f2172"
+  }
+}
