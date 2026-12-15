@@ -21,6 +21,7 @@
 #include <SDL3/SDL_log.h>
 #endif
 #if defined(__3DS__)
+#include "p2_3ds_gpu.hpp"
 #include "p2_3ds_host.hpp"
 #include <3ds.h>
 #endif
@@ -101,6 +102,8 @@ public:
     void push_pack(std::span<const std::uint8_t> pack) {
         if (pack.size() < 14u || pack[0] != 0u || pack[1] != 0u || pack[2] != 1u || pack[3] != 0xBAu) return;
         std::size_t offset = 14u + (pack[13] & 7u);
+        bool got_video = false;
+        bool got_audio = false;
         while (offset + 6u <= pack.size() && pack[offset] == 0u && pack[offset + 1u] == 0u && pack[offset + 2u] == 1u) {
             const std::uint8_t stream = pack[offset + 3u];
             const std::size_t length = (static_cast<std::size_t>(pack[offset + 4u]) << 8u) | pack[offset + 5u];
@@ -119,13 +122,15 @@ public:
             if (stream == 0xE0u) {
                 if (pts >= 0) video_stamps_.push_back(Stamp{video_.size(), pts, dts >= 0 ? dts : pts});
                 video_.insert(video_.end(), payload.begin(), payload.end());
+                got_video = true;
             } else if (payload.size() > 4u && payload[0] == 0u) {
                 if (pts >= 0) audio_stamps_.push_back(Stamp{audio_.size(), pts, pts});
                 audio_.insert(audio_.end(), payload.begin() + 4, payload.end());
+                got_audio = true;
             }
         }
-        split_video();
-        split_audio();
+        if (got_video) split_video();
+        if (got_audio) split_audio();
     }
 
     void end_of_stream() {
@@ -203,7 +208,7 @@ private:
             }
             last_video_pts_ = unit.pts;
             last_video_dts_ = unit.dts;
-            video_units_.push_back(unit);
+            video_units_.push_back(std::move(unit));
             consumed = end;
             ++index;
         }
@@ -242,7 +247,7 @@ private:
                 unit.pts = last_audio_pts_ + static_cast<std::int64_t>(kMpegAtracSamples) * 90000 / 44100;
             unit.dts = unit.pts;
             last_audio_pts_ = unit.pts;
-            audio_units_.push_back(unit);
+            audio_units_.push_back(std::move(unit));
             consumed += size;
         }
         if (consumed == 0u) return;
@@ -274,6 +279,9 @@ struct MpegYuvFrame {
     std::vector<std::uint8_t> v;
 #if defined(__3DS__)
     std::vector<std::uint16_t> rgb565;
+#endif
+#if defined(P2_HAS_FFMPEG)
+    std::shared_ptr<AVFrame> av_ref;
 #endif
 };
 
@@ -902,6 +910,21 @@ bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> ann
         }
         out.width = w;
         out.height = h;
+#if defined(__3DS__)
+        if (!out.av_ref || out.av_ref.use_count() > 1) {
+            out.av_ref = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *f) {
+                if (f != nullptr) av_frame_free(&f);
+            });
+        } else {
+            av_frame_unref(out.av_ref.get());
+        }
+        if (out.av_ref && av_frame_ref(out.av_ref.get(), state.avc_frame) >= 0) {
+            out.y_stride = state.avc_frame->linesize[0];
+            out.uv_stride = state.avc_frame->linesize[1];
+            got = true;
+            continue;
+        }
+#endif
         out.y_stride = w;
         out.uv_stride = (w + 1) / 2;
         out.y.resize(static_cast<std::size_t>(out.y_stride) * static_cast<std::size_t>(h));
@@ -1487,6 +1510,9 @@ void register_mpeg(HleRegistrar &hle) {
         if (MpegState *state = find_mpeg(arg(ctx, 0))) {
             codecs().mpeg_instances.erase(state->mpeg);
         }
+#if defined(__3DS__)
+        ctr_gpu_clear_mpeg_tex();
+#endif
         kernel().finish(ctx, 0u);
     });
     hle.bind("sceMpeg", 0x21FF80E4u, "sceMpegQueryStreamOffset", [](Runtime &rt, AllegrexContext &ctx) {
@@ -1648,7 +1674,12 @@ void register_mpeg(HleRegistrar &hle) {
 #endif
                 if (slot.y.empty() && !fallback->y.empty()) {
                     slot = *fallback;
+                } else
+#if defined(P2_HAS_FFMPEG)
+                if (!slot.av_ref && fallback->av_ref) {
+                    slot = *fallback;
                 }
+#endif
             }
 #endif
             ++state->pictures;
@@ -1669,8 +1700,12 @@ void register_mpeg(HleRegistrar &hle) {
             it = state->ycbcr_buffers.find(rt.memory().load32(src_addr));
         }
         const auto has_frame_pixels = [](const MpegYuvFrame &f) noexcept -> bool {
-#if defined(__3DS__)
+#if defined(__3DS__) && defined(P2_HAS_FFMPEG)
+            return !f.y.empty() || !f.rgb565.empty() || static_cast<bool>(f.av_ref);
+#elif defined(__3DS__)
             return !f.y.empty() || !f.rgb565.empty();
+#elif defined(P2_HAS_FFMPEG)
+            return !f.y.empty() || static_cast<bool>(f.av_ref);
 #else
             return !f.y.empty();
 #endif
@@ -1696,6 +1731,21 @@ void register_mpeg(HleRegistrar &hle) {
             const int ry = static_cast<int>(rt.memory().load32(range_ptr + 4u));
             const int rw = std::min(static_cast<int>(rt.memory().load32(range_ptr + 8u)), std::max(0, yuv->width - rx));
             const int rh = std::min(static_cast<int>(rt.memory().load32(range_ptr + 12u)), std::max(0, yuv->height - ry));
+#if defined(__3DS__) && defined(P2_HAS_FFMPEG)
+            if (rx == 0 && ry == 0) {
+                const AVFrame *af = yuv->av_ref.get();
+                const std::uint8_t *yp = af != nullptr ? af->data[0] : (!yuv->y.empty() ? yuv->y.data() : nullptr);
+                const std::uint8_t *up = af != nullptr ? af->data[1] : (!yuv->u.empty() ? yuv->u.data() : nullptr);
+                const std::uint8_t *vp = af != nullptr ? af->data[2] : (!yuv->v.empty() ? yuv->v.data() : nullptr);
+                const int ys = af != nullptr ? af->linesize[0] : yuv->y_stride;
+                const int uvs = af != nullptr ? af->linesize[1] : yuv->uv_stride;
+                if (yp != nullptr && up != nullptr && vp != nullptr &&
+                    ctr_gpu_upload_mpeg_yuv(dst_addr, rw, rh, yp, ys, up, vp, uvs)) {
+                    kernel().finish(ctx, 0u);
+                    return;
+                }
+            }
+#endif
             const std::size_t dst_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(ry + rh) * 4u;
             if (rw > 0 && rh > 0) {
                 if (std::uint8_t *dst_ptr = rt.memory().raw_pointer(dst_addr, dst_bytes)) {
@@ -1759,9 +1809,23 @@ void register_mpeg(HleRegistrar &hle) {
                         for (int row = 0; row < rh; ++row) {
                             const int sy = ry + row;
                             const int cy = sy >> 1;
-                            const std::uint8_t *y_row = yuv->y.data() + static_cast<std::size_t>(sy) * yuv->y_stride;
-                            const std::uint8_t *u_row = yuv->u.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
-                            const std::uint8_t *v_row = yuv->v.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
+#if defined(P2_HAS_FFMPEG)
+                            const AVFrame *af = yuv->av_ref.get();
+                            const std::uint8_t *yp = af != nullptr ? af->data[0] : yuv->y.data();
+                            const std::uint8_t *up = af != nullptr ? af->data[1] : yuv->u.data();
+                            const std::uint8_t *vp = af != nullptr ? af->data[2] : yuv->v.data();
+                            const int ys = af != nullptr ? af->linesize[0] : yuv->y_stride;
+                            const int uvs = af != nullptr ? af->linesize[1] : yuv->uv_stride;
+#else
+                            const std::uint8_t *yp = yuv->y.data();
+                            const std::uint8_t *up = yuv->u.data();
+                            const std::uint8_t *vp = yuv->v.data();
+                            const int ys = yuv->y_stride;
+                            const int uvs = yuv->uv_stride;
+#endif
+                            const std::uint8_t *y_row = yp + static_cast<std::size_t>(sy) * ys;
+                            const std::uint8_t *u_row = up + static_cast<std::size_t>(cy) * uvs;
+                            const std::uint8_t *v_row = vp + static_cast<std::size_t>(cy) * uvs;
                             std::uint32_t *out_row = reinterpret_cast<std::uint32_t *>(
                                 dst_ptr + static_cast<std::size_t>(row) * dst_stride * 4u);
                             int col = 0;

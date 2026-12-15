@@ -314,27 +314,42 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &game_dir, const
             return static_cast<std::int32_t>(io_error::kBadFileDescriptor);
         }
         OpenFile &file = found->second;
-        std::vector<std::uint8_t> buffer;
+        std::size_t actual_read = 0u;
         if (file.kind == OpenFile::Kind::Disc) {
             const std::uint64_t available = file.position < file.size ? file.size - file.position : 0u;
             requested = static_cast<std::uint32_t>(std::min<std::uint64_t>(requested, available));
-            buffer.resize(requested);
-            const std::size_t count = io().disc->read(file.disc_offset + file.position, buffer);
-            buffer.resize(count);
+            if (std::uint8_t *direct = rt.memory().raw_pointer(address, requested)) {
+                actual_read = io().disc->read(file.disc_offset + file.position, std::span<std::uint8_t>(direct, requested));
+            } else {
+                std::vector<std::uint8_t> buffer(requested);
+                actual_read = io().disc->read(file.disc_offset + file.position, buffer);
+                if (actual_read > 0u) {
+                    rt.memory().copy_in(address, std::span<const std::uint8_t>(buffer.data(), actual_read));
+                }
+            }
         } else {
-            buffer.resize(requested);
-            file.host->clear();
-            file.host->seekg(static_cast<std::streamoff>(file.position));
-            file.host->read(reinterpret_cast<char *>(buffer.data()), requested);
-            buffer.resize(static_cast<std::size_t>(file.host->gcount()));
+            if (std::uint8_t *direct = rt.memory().raw_pointer(address, requested)) {
+                file.host->clear();
+                file.host->seekg(static_cast<std::streamoff>(file.position));
+                file.host->read(reinterpret_cast<char *>(direct), requested);
+                actual_read = static_cast<std::size_t>(file.host->gcount());
+            } else {
+                std::vector<std::uint8_t> buffer(requested);
+                file.host->clear();
+                file.host->seekg(static_cast<std::streamoff>(file.position));
+                file.host->read(reinterpret_cast<char *>(buffer.data()), requested);
+                actual_read = static_cast<std::size_t>(file.host->gcount());
+                if (actual_read > 0u) {
+                    rt.memory().copy_in(address, std::span<const std::uint8_t>(buffer.data(), actual_read));
+                }
+            }
         }
-        rt.memory().copy_in(address, buffer);
         if (trace_io())
             std::cerr << "[io] read fd=" << fd << " " << file.path << " offset=" << file.position
-                      << " size=" << buffer.size() << " -> " << psprecomp::hex32(address) << "\n";
-        file.position += buffer.size();
-        file.async_result = buffer.size();
-        return static_cast<std::int64_t>(buffer.size());
+                      << " size=" << actual_read << " -> " << psprecomp::hex32(address) << "\n";
+        file.position += actual_read;
+        file.async_result = actual_read;
+        return static_cast<std::int64_t>(actual_read);
     };
     hle.add("IoFileMgrForUser", "sceIoRead", [do_read](Runtime &rt, AllegrexContext &ctx) {
         kernel().finish(ctx, static_cast<std::uint32_t>(do_read(rt, arg(ctx, 0), arg(ctx, 1), arg(ctx, 2))));
