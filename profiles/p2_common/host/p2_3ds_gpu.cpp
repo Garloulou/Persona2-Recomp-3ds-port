@@ -205,6 +205,7 @@ struct CtrGpuBackend::Impl {
     std::unordered_map<std::uint64_t, std::uint16_t> addr_churn;
     std::uint64_t serial{};
     struct FrameTexMemo {
+        std::uint32_t gen{};
         std::uint32_t address{};
         std::uint32_t clut_address{};
         std::uint16_t width{};
@@ -220,9 +221,10 @@ struct CtrGpuBackend::Impl {
         std::uint64_t key{};
         CachedCtrTex *cached{};
     };
-    std::array<FrameTexMemo, 32u> frame_tex_memo{};
-    std::size_t frame_tex_memo_count{};
-    std::size_t last_tex_memo_idx{};
+    static constexpr std::size_t kMemoBuckets = 64u;
+    std::array<FrameTexMemo, kMemoBuckets * 2u> frame_tex_memo{};
+    std::uint32_t memo_gen{1u};
+    std::uint8_t memo_rr{};
     std::size_t total_tex_bytes{};
     std::vector<std::uint32_t> raw_rgba;
     std::uint8_t *staging_arena{};
@@ -335,8 +337,7 @@ struct CtrGpuBackend::Impl {
         if (oldest->second.byte_size <= total_tex_bytes) total_tex_bytes -= oldest->second.byte_size;
         if (oldest->second.valid) C3D_TexDelete(&oldest->second.tex);
         textures.erase(oldest);
-        frame_tex_memo_count = 0u;
-        last_tex_memo_idx = 0u;
+        ++memo_gen;
     }
 
     void evict_textures_if_needed(std::size_t needed_bytes) {
@@ -354,56 +355,56 @@ struct CtrGpuBackend::Impl {
         const std::uint8_t swiz = tex.swizzled ? 1u : 0u;
         const std::uint8_t tcc = tex.alpha_from_texture ? 1u : 0u;
         const auto match_memo = [&](const FrameTexMemo &m) noexcept -> bool {
-            return m.address == tex.address && m.clut_address == tex.clut_address &&
+            return m.gen == memo_gen && m.address == tex.address && m.clut_address == tex.clut_address &&
                 m.width == tex.width && m.height == tex.height && m.buffer_width == tex.buffer_width &&
                 m.format == tex.format && m.swizzled == swiz && m.alpha_from_tex == tcc &&
                 m.clut_format == tex.clut_format && m.clut_shift == tex.clut_shift &&
                 m.clut_mask == tex.clut_mask && m.clut_offset == tex.clut_offset;
         };
-        if (last_tex_memo_idx < frame_tex_memo_count) {
-            const auto &m = frame_tex_memo[last_tex_memo_idx];
-            if (match_memo(m) && m.cached != nullptr) {
-                m.cached->last_used = ++serial;
-                return m.cached;
-            }
-        }
+        const std::size_t bucket =
+            ((tex.address >> 4u) ^ (tex.clut_address >> 3u) ^ (static_cast<std::uint32_t>(tex.format) << 4u)) &
+            (kMemoBuckets - 1u);
+        const std::size_t slot0 = bucket * 2u;
+        const std::size_t slot1 = slot0 + 1u;
         std::uint64_t key = 0u;
-        std::size_t memo_slot = frame_tex_memo.size();
-        for (std::size_t mi = 0; mi < frame_tex_memo_count; ++mi) {
-            if (match_memo(frame_tex_memo[mi])) {
-                memo_slot = mi;
-                last_tex_memo_idx = mi;
-                if (frame_tex_memo[mi].cached != nullptr) {
-                    frame_tex_memo[mi].cached->last_used = ++serial;
-                    return frame_tex_memo[mi].cached;
-                }
-                key = frame_tex_memo[mi].key;
-                break;
+        std::size_t memo_slot = slot0;
+        if (match_memo(frame_tex_memo[slot0])) {
+            if (frame_tex_memo[slot0].cached != nullptr) {
+                frame_tex_memo[slot0].cached->last_used = ++serial;
+                return frame_tex_memo[slot0].cached;
             }
-        }
-        const GPU_TEXCOLOR ctr_fmt = pick_ctr_tex_format(tex);
-        if (memo_slot >= frame_tex_memo.size()) {
+            key = frame_tex_memo[slot0].key;
+            memo_slot = slot0;
+        } else if (match_memo(frame_tex_memo[slot1])) {
+            if (frame_tex_memo[slot1].cached != nullptr) {
+                frame_tex_memo[slot1].cached->last_used = ++serial;
+                return frame_tex_memo[slot1].cached;
+            }
+            key = frame_tex_memo[slot1].key;
+            memo_slot = slot1;
+        } else {
+            const GPU_TEXCOLOR ctr_fmt_tmp = pick_ctr_tex_format(tex);
             const u64 t0 = prof_enabled ? svcGetSystemTick() : 0u;
             key = gpu::texture_key(memory, tex);
-            if (tex.format == gpu::TextureFormat::Rgba8888 && ctr_fmt == GPU_RGB565) key ^= 0x56508888ull;
+            if (tex.format == gpu::TextureFormat::Rgba8888 && ctr_fmt_tmp == GPU_RGB565) key ^= 0x56508888ull;
             if (prof_enabled) prof_hash_ticks += (svcGetSystemTick() - t0);
-            if (frame_tex_memo_count < frame_tex_memo.size()) {
-                memo_slot = frame_tex_memo_count++;
-                last_tex_memo_idx = memo_slot;
-                frame_tex_memo[memo_slot] = FrameTexMemo{
-                    tex.address, tex.clut_address, tex.width, tex.height,
-                    static_cast<std::uint16_t>(tex.buffer_width),
-                    static_cast<std::uint16_t>(tex.clut_mask), tex.format,
-                    swiz, tcc,
-                    static_cast<std::uint8_t>(tex.clut_format),
-                    static_cast<std::uint8_t>(tex.clut_shift),
-                    static_cast<std::uint8_t>(tex.clut_offset), key, nullptr};
-            }
+            memo_slot = (frame_tex_memo[slot0].gen != memo_gen) ? slot0
+                : (frame_tex_memo[slot1].gen != memo_gen) ? slot1
+                : (slot0 + ((memo_rr ^= 1u) & 1u));
+            frame_tex_memo[memo_slot] = FrameTexMemo{
+                memo_gen, tex.address, tex.clut_address, tex.width, tex.height,
+                static_cast<std::uint16_t>(tex.buffer_width),
+                static_cast<std::uint16_t>(tex.clut_mask), tex.format,
+                swiz, tcc,
+                static_cast<std::uint8_t>(tex.clut_format),
+                static_cast<std::uint8_t>(tex.clut_shift),
+                static_cast<std::uint8_t>(tex.clut_offset), key, nullptr};
         }
+        const GPU_TEXCOLOR ctr_fmt = pick_ctr_tex_format(tex);
         ++serial;
         if (auto it = textures.find(key); it != textures.end()) {
             it->second.last_used = serial;
-            if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = &it->second;
+            frame_tex_memo[memo_slot].cached = &it->second;
             return &it->second;
         }
         const std::uint16_t orig_w = tex.width;
@@ -416,7 +417,7 @@ struct CtrGpuBackend::Impl {
             dit->second.valid && dit->second.content_key == key &&
             dit->second.hw_w == hw_w && dit->second.hw_h == hw_h) {
             dit->second.last_used = serial;
-            if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = &dit->second;
+            frame_tex_memo[memo_slot].cached = &dit->second;
             return &dit->second;
         }
         const std::uint64_t dyn_key_other = (shape_key << 1u) | ((frame_slot ^ 1u) & 1u);
@@ -424,7 +425,7 @@ struct CtrGpuBackend::Impl {
             dit->second.valid && dit->second.content_key == key &&
             dit->second.hw_w == hw_w && dit->second.hw_h == hw_h) {
             dit->second.last_used = serial;
-            if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = &dit->second;
+            frame_tex_memo[memo_slot].cached = &dit->second;
             return &dit->second;
         }
         ++prof_tex_misses;
@@ -638,6 +639,7 @@ struct CtrGpuBackend::Impl {
             GSPGPU_FlushDataCache(entry_ptr->tex.data, static_cast<u32>(tex_bytes));
         }
         C3D_TexFlush(&entry_ptr->tex);
+        if (raw_rgba.capacity() > 65536u) std::vector<std::uint32_t>().swap(raw_rgba);
         if (prof_enabled) prof_morton_ticks += (svcGetSystemTick() - t3);
 
         CachedCtrTex *inserted = nullptr;
@@ -658,7 +660,7 @@ struct CtrGpuBackend::Impl {
             total_tex_bytes += tex_bytes;
             inserted = &textures.emplace(key, local_entry).first->second;
         }
-        if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = inserted;
+        frame_tex_memo[memo_slot].cached = inserted;
         return inserted;
     }
 
@@ -848,9 +850,8 @@ void CtrGpuBackend::shutdown() {
 }
 
 void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &memory, const gpu::BlockTransfer &transfer) {
-    if (impl_ != nullptr) {
-        impl_->frame_tex_memo_count = 0u;
-        impl_->last_tex_memo_idx = 0u;
+    if (impl_ != nullptr && !impl_->is_display_target(transfer.destination & 0x1FFFFFFFu)) {
+        ++impl_->memo_gen;
     }
     if (transfer.width == 0u || transfer.height == 0u || transfer.bytes_per_pixel == 0u) return;
     const std::uint32_t bpp = transfer.bytes_per_pixel;
@@ -1342,8 +1343,7 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
         impl_->fb_addr_b = fb_addr;
     }
     const u64 tp0 = impl_->prof_enabled ? svcGetSystemTick() : 0u;
-    impl_->frame_tex_memo_count = 0u;
-    impl_->last_tex_memo_idx = 0u;
+    ++impl_->memo_gen;
     if (impl_->in_frame) {
         impl_->flush_batch();
         if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {

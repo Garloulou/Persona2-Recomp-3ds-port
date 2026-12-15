@@ -11,9 +11,9 @@
 #include <cstring>
 #include <malloc.h>
 
-// Reserve 3.25 MiB for linearAlloc (citro3d cmdbuf + VBO + 1 MiB texture staging arena + audio + GSP FBs) instead of libctru's 32 MiB default.
+// Reserve 3.125 MiB for linearAlloc (citro3d cmdbuf + VBO + 1 MiB texture staging arena + audio + RGB565 FBs).
 extern "C" {
-u32 __ctru_linear_heap_size = 3328u * 1024u;
+u32 __ctru_linear_heap_size = 3200u * 1024u;
 }
 
 namespace p2_psp {
@@ -58,7 +58,7 @@ void ctr_host_init_early() {
         if (R_SUCCEEDED(APT_CheckNew3DS(&is_new3ds)) && is_new3ds) {
             osSetSpeedupEnable(true);
         }
-        gfxInit(GSP_RGB565_OES, GSP_BGR8_OES, false);
+        gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
         gfxSetDoubleBuffering(GFX_TOP, true);
         consoleInit(GFX_BOTTOM, nullptr);
         s.gfx_ready = true;

@@ -329,6 +329,7 @@ struct AtracSlot {
     std::int32_t loop_num{};
     std::int32_t position{};
     std::vector<std::uint8_t> stream_bytes;
+    std::size_t stream_bytes_len{};
     std::uint32_t total_file_size{};
     std::uint32_t file_write_pos{};
     std::uint32_t packet_index{};
@@ -883,7 +884,7 @@ std::int32_t atrac_remain_frames(const AtracSlot &slot) {
     const std::uint32_t blk = std::max<std::uint32_t>(slot.track.block_align, 1u);
     const std::size_t consumed = static_cast<std::size_t>(slot.track.data_offset) +
         static_cast<std::size_t>(slot.packet_index) * blk;
-    const std::size_t buffered = slot.stream_bytes.size() > consumed ? slot.stream_bytes.size() - consumed : 0u;
+    const std::size_t buffered = slot.stream_bytes_len > consumed ? slot.stream_bytes_len - consumed : 0u;
     return static_cast<std::int32_t>(buffered / blk);
 }
 
@@ -906,13 +907,14 @@ void register_atrac(HleRegistrar &hle) {
             slot->total_file_size = track.data_offset + track.data_size;
             slot->file_write_pos = size;
             slot->all_in_memory = (slot->total_file_size != 0u && size >= slot->total_file_size);
+            slot->stream_bytes_len = size;
+#if defined(P2_HAS_FFMPEG)
             slot->stream_bytes.resize(size);
             if (const std::uint8_t *raw = rt.memory().raw_pointer(buf, size)) {
                 std::memcpy(slot->stream_bytes.data(), raw, size);
             } else {
                 for (std::uint32_t i = 0; i < size; ++i) slot->stream_bytes[i] = rt.memory().load8(buf + i);
             }
-#if defined(P2_HAS_FFMPEG)
             init_atrac_decoder(*slot);
 #endif
             if (trace_atrac()) {
@@ -968,6 +970,7 @@ void register_atrac(HleRegistrar &hle) {
         }
         if (bytes > 0u && slot->buffer != 0u) {
             const std::uint32_t copy_bytes = std::min(bytes, slot->buffer_size);
+#if defined(P2_HAS_FFMPEG)
             const std::size_t old_size = slot->stream_bytes.size();
             slot->stream_bytes.resize(old_size + copy_bytes);
             if (const std::uint8_t *raw = rt.memory().raw_pointer(slot->buffer, copy_bytes)) {
@@ -977,6 +980,8 @@ void register_atrac(HleRegistrar &hle) {
                     slot->stream_bytes[old_size + i] = rt.memory().load8(slot->buffer + i);
                 }
             }
+#endif
+            slot->stream_bytes_len += copy_bytes;
             slot->file_write_pos += copy_bytes;
         }
         kernel().finish(ctx, 0u);
@@ -1132,7 +1137,7 @@ void register_atrac(HleRegistrar &hle) {
                 }
 #endif
             } else {
-                for (std::uint32_t i = 0; i < samples * 4u; i += 4u) rt.memory().store32(out_addr + i, 0u);
+                rt.memory().zero(out_addr, samples * 4u);
             }
         }
         ++slot->packet_index;
@@ -1553,8 +1558,11 @@ bool deserialize_audio_codecs_state(BinaryReader &in) {
             !in.read_pod(s->packet_index) || !in.read_bool(s->all_in_memory)) {
             return false;
         }
+        s->stream_bytes_len = s->stream_bytes.size();
 #if defined(P2_HAS_FFMPEG)
         init_atrac_decoder(*s);
+#else
+        std::vector<std::uint8_t>().swap(s->stream_bytes);
 #endif
         restored[i] = std::move(s);
     }

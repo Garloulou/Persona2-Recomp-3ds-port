@@ -308,7 +308,11 @@ void SasCore::step_envelope(SasVoice &voice) {
 }
 
 void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output, std::size_t frames) {
+#if defined(__3DS__)
+    static std::vector<float> accum;
+#else
     thread_local std::vector<float> accum;
+#endif
     accum.assign(frames * 2u, 0.0f);
 
     for (std::uint32_t index = 0; index < max_voices_; ++index) {
@@ -324,6 +328,12 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
         const float pan_r = static_cast<float>(voice.right) / static_cast<float>(kVolumeUnity);
 
         for (std::size_t frame = 0; frame < frames; ++frame) {
+#if defined(__3DS__)
+            const float t = static_cast<float>(voice.phase) * (1.0f / static_cast<float>(kPitchUnity));
+            const float y1 = static_cast<float>(voice.previous);
+            const float y2 = static_cast<float>(voice.current);
+            const float sample = y1 + (y2 - y1) * t;
+#else
             // Smooth overshoot-guarded cubic interpolation preserves crisp SFX without ringing.
             const float t = static_cast<float>(voice.phase) / static_cast<float>(kPitchUnity);
             const float y0 = static_cast<float>(voice.prev2);
@@ -339,6 +349,7 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
             const float hi = std::max(y1, y2);
             const float margin = 0.15f * (hi - lo);
             const float sample = std::clamp(cubic, lo - margin, hi + margin);
+#endif
 
             step_envelope(voice);
             const float env = static_cast<float>(voice.envelope) / 32768.0f;
@@ -365,12 +376,19 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
     // Soft-knee saturation prevents harsh clipping distortion on dense battle SFX mixes.
     for (std::size_t i = 0; i < frames * 2u; ++i) {
         const float s = accum[i];
+#if defined(__3DS__)
+        int v = static_cast<int>(s);
+        if (v > 26000) v = 26000 + ((v - 26000) * 6767) / (6767 + (v - 26000));
+        else if (v < -26000) v = -26000 - ((-v - 26000) * 6767) / (6767 + (-v - 26000));
+        output[i] = static_cast<std::int16_t>(std::clamp(v, -32768, 32767));
+#else
         float out_f = s;
         if (std::abs(s) > 26000.0f) {
             const float norm = s / 32767.0f;
             out_f = std::tanh(norm * 0.90f) / std::tanh(0.90f) * 32767.0f;
         }
         output[i] = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lrintf(out_f)), -32768, 32767));
+#endif
     }
 }
 

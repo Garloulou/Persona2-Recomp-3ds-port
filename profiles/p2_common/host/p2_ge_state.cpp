@@ -266,7 +266,7 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
     const std::uint32_t bones = std::min<std::uint32_t>(layout.weight_count, 8u);
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint8_t *base = data + static_cast<std::size_t>(Gather ? indices[i] : i) * layout.stride;
-        Vertex vertex{};
+        Vertex &vertex = out[i];
         if (layout.texcoord_offset != kNoField) {
             const std::uint8_t *at = base + layout.texcoord_offset;
             switch (texcoord_type) {
@@ -327,7 +327,6 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
                 vertex.normal = normal;
             }
         }
-        out[i] = vertex;
     }
 }
 
@@ -1146,14 +1145,22 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
     call.material_color = material_color_;
     call.lighting_enabled = lighting_enabled_;
     call.has_vertex_color = ((vertex_type_ >> 2u) & 7u) != 0u;
-    call.lighting = lighting_;
-    call.fog = fog_;
     call.environment_version = environment_version_;
     call.material_version = material_version_;
+#if defined(__3DS__)
+    if (!call.through) {
+        call.world = world_;
+        call.view = view_;
+        call.projection = projection_;
+    }
+#else
+    call.lighting = lighting_;
+    call.fog = fog_;
     call.world = world_;
     call.view = view_;
     call.projection = projection_;
     call.texture_matrix = texture_matrix_;
+#endif
 
     // P2_TRACE_RENDER: from here to the decoded vertices is "decode".
     const bool split = false;
@@ -1163,36 +1170,46 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
     if (index_type != 0u && index_address_ != 0u) {
         // A list that points its indices outside RAM is malformed; skip the draw
         // rather than faulting the whole runtime on it.
-        if (!memory.contains(index_address_, count * (index_type == 1u ? 1u : index_type == 2u ? 2u : 4u))) return;
         const std::uint32_t index_size = index_type == 1u ? 1u : index_type == 2u ? 2u : 4u;
+        if (!memory.contains(index_address_, static_cast<std::size_t>(count) * index_size)) return;
         // Resolve the index run once; a run that is not contiguous in host
         // memory falls back to checked loads.
         const std::uint8_t *raw = memory.raw_pointer(index_address_, static_cast<std::size_t>(count) * index_size);
         call.indices.resize(count);
         std::uint32_t lowest = 0xFFFFFFFFu;
         std::uint32_t highest = 0u;
-        for (std::uint32_t i = 0; i < count; ++i) {
-            std::uint32_t index = 0u;
-            if (raw != nullptr) {
-                if (index_type == 1u) {
-                    index = raw[i];
-                } else if (index_type == 2u) {
-                    std::uint16_t value{};
-                    std::memcpy(&value, raw + i * 2u, sizeof(value));
-                    index = value;
-                } else {
-                    std::memcpy(&index, raw + i * 4u, sizeof(index));
-                }
-            } else if (index_type == 1u) {
-                index = memory.load8(index_address_ + i);
-            } else if (index_type == 2u) {
-                index = memory.load16(index_address_ + i * 2u);
-            } else {
-                index = memory.load32(index_address_ + i * 4u);
+        if (raw != nullptr && index_type == 2u && (reinterpret_cast<std::uintptr_t>(raw) & 1u) == 0u) {
+            const auto *raw16 = reinterpret_cast<const std::uint16_t *>(raw);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::uint32_t index = raw16[i];
+                lowest = std::min(lowest, index);
+                highest = std::max(highest, index);
+                call.indices[i] = static_cast<std::uint16_t>(index);
             }
-            lowest = std::min(lowest, index);
-            highest = std::max(highest, index);
-            call.indices[i] = static_cast<std::uint16_t>(index);
+        } else {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                std::uint32_t index = 0u;
+                if (raw != nullptr) {
+                    if (index_type == 1u) {
+                        index = raw[i];
+                    } else if (index_type == 2u) {
+                        std::uint16_t value{};
+                        std::memcpy(&value, raw + i * 2u, sizeof(value));
+                        index = value;
+                    } else {
+                        std::memcpy(&index, raw + i * 4u, sizeof(index));
+                    }
+                } else if (index_type == 1u) {
+                    index = memory.load8(index_address_ + i);
+                } else if (index_type == 2u) {
+                    index = memory.load16(index_address_ + i * 2u);
+                } else {
+                    index = memory.load32(index_address_ + i * 4u);
+                }
+                lowest = std::min(lowest, index);
+                highest = std::max(highest, index);
+                call.indices[i] = static_cast<std::uint16_t>(index);
+            }
         }
         // Games draw a mesh as many indexed prims into one shared vertex
         // buffer. Decode only the vertices this prim references, not the
@@ -1204,7 +1221,24 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
         vertex_count = count != 0u ? highest - lowest + 1u : 0u;
     }
 
-    const std::uint32_t probe = decode_vertices(memory, vertex_address_, vertex_type_, 0u, call.vertices);
+    const std::uint32_t probe = [&]() noexcept -> std::uint32_t {
+        static constexpr std::uint32_t kCompSz[4] = {0u, 1u, 2u, 4u};
+        static constexpr std::uint32_t kColSz[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
+        std::uint32_t off = 0u;
+        std::uint32_t big = 1u;
+        const auto add_f = [&](std::uint32_t c, std::uint32_t n) noexcept {
+            if (c == 0u) return;
+            off = (off + c - 1u) & ~(c - 1u);
+            if (c > big) big = c;
+            off += c * n;
+        };
+        add_f(kCompSz[(vertex_type_ >> 9u) & 3u], ((vertex_type_ >> 14u) & 7u) + 1u);
+        add_f(kCompSz[vertex_type_ & 3u], 2u);
+        add_f(kColSz[(vertex_type_ >> 2u) & 7u], 1u);
+        add_f(kCompSz[(vertex_type_ >> 5u) & 3u], 3u);
+        add_f(kCompSz[(vertex_type_ >> 7u) & 3u], 3u);
+        return ((off + big - 1u) & ~(big - 1u)) * (((vertex_type_ >> 18u) & 7u) + 1u);
+    }();
     if (probe == 0u) return;
     const std::uint32_t first_address = vertex_address_ + first_vertex * probe;
     if (!memory.contains(first_address, static_cast<std::size_t>(probe) * vertex_count)) return;

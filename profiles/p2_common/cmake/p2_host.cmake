@@ -276,6 +276,20 @@ function(p2_configure_host_target target_name)
             "${P2_COMMON_HOST_DIR}/p2_3ds_gpu.cpp"
             "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
             "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_sas_core.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_hle_audio_codecs.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_hle_threadman.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_kernel.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_hle.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_iso.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_3ds_host.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_sdl_host.cpp"
+            PROPERTIES COMPILE_OPTIONS "-O3;-fomit-frame-pointer")
+        set_source_files_properties(
+            "${PROJECT_SOURCE_DIR}/src/interpreter.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime.cpp"
+            "${PROJECT_SOURCE_DIR}/src/guest_memory.cpp"
+            DIRECTORY "${PROJECT_SOURCE_DIR}"
             PROPERTIES COMPILE_OPTIONS "-O3;-fomit-frame-pointer")
         find_program(CTR_PICASSO_EXE NAMES picasso
             HINTS /opt/devkitpro/tools/bin C:/devkitPro/tools/bin)

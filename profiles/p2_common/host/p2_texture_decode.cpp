@@ -63,7 +63,11 @@ bool reuse_buffers() {
 // Swizzled textures are stored as 16-byte wide, 8-row blocks.
 void unswizzle(std::vector<std::uint8_t> &data, std::uint32_t row_bytes, std::uint32_t rows) {
     if (row_bytes % 16u != 0u || rows % 8u != 0u) return;
+#if defined(__3DS__)
+    static std::vector<std::uint8_t> kept;
+#else
     thread_local std::vector<std::uint8_t> kept;
+#endif
     std::vector<std::uint8_t> fresh;
     std::vector<std::uint8_t> &source = reuse_buffers() ? kept : fresh;
     source.assign(data.begin(), data.end());
@@ -533,11 +537,13 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
         return true;
     }
 
-    thread_local std::vector<std::uint8_t> kept;
-    std::vector<std::uint8_t> fresh;
 #if defined(__3DS__)
+    static std::vector<std::uint8_t> kept;
+    std::vector<std::uint8_t> fresh;
     const bool use_kept = reuse_buffers() && total <= 65536u;
 #else
+    thread_local std::vector<std::uint8_t> kept;
+    std::vector<std::uint8_t> fresh;
     const bool use_kept = reuse_buffers();
 #endif
     std::vector<std::uint8_t> &data = use_kept ? kept : fresh;
@@ -648,11 +654,24 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
             std::uint64_t lanes[4] = {
                 key, key ^ 0x9E3779B97F4A7C15ull, key ^ 0xC2B2AE3D27D4EB4Full, key ^ 0x165667B19E3779F9ull};
             std::uint32_t offset = 0;
-            for (; offset + 32u <= size; offset += 32u) {
-                for (int lane = 0; lane < 4; ++lane) {
-                    std::uint64_t word{};
-                    std::memcpy(&word, data + offset + static_cast<std::uint32_t>(lane) * 8u, sizeof(word));
-                    lanes[lane] = (lanes[lane] ^ word) * 0x100000001B3ull;
+            if ((reinterpret_cast<std::uintptr_t>(data) & 7u) == 0u) {
+                const auto *w64 = reinterpret_cast<const std::uint64_t *>(data);
+                const std::uint32_t qwords = size >> 3u;
+                std::uint32_t q = 0u;
+                for (; q + 4u <= qwords; q += 4u) {
+                    lanes[0] = (lanes[0] ^ w64[q]) * 0x100000001B3ull;
+                    lanes[1] = (lanes[1] ^ w64[q + 1u]) * 0x100000001B3ull;
+                    lanes[2] = (lanes[2] ^ w64[q + 2u]) * 0x100000001B3ull;
+                    lanes[3] = (lanes[3] ^ w64[q + 3u]) * 0x100000001B3ull;
+                }
+                offset = q << 3u;
+            } else {
+                for (; offset + 32u <= size; offset += 32u) {
+                    for (int lane = 0; lane < 4; ++lane) {
+                        std::uint64_t word{};
+                        std::memcpy(&word, data + offset + static_cast<std::uint32_t>(lane) * 8u, sizeof(word));
+                        lanes[lane] = (lanes[lane] ^ word) * 0x100000001B3ull;
+                    }
                 }
             }
             for (const std::uint64_t lane : lanes) mix(lane);

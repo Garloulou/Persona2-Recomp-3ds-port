@@ -10,6 +10,19 @@ namespace p2_psp {
 
 enum class TimingPhase { Guest, Pacing, Render, Present };
 
+#if defined(__3DS__)
+class FrameTiming {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    explicit FrameTiming(TimingPhase) noexcept {}
+    FrameTiming(const FrameTiming &) = delete;
+    FrameTiming &operator=(const FrameTiming &) = delete;
+    ~FrameTiming() = default;
+
+    static void report(bool, bool = false) noexcept {}
+};
+#else
 class FrameTiming {
 public:
     using Clock = std::chrono::steady_clock;
@@ -73,5 +86,6 @@ private:
     inline static thread_local std::array<std::chrono::microseconds::rep, 4> maxima_{};
     inline static thread_local std::array<unsigned, 4> samples_{};
 };
+#endif
 
 } // namespace p2_psp
