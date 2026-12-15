@@ -23,7 +23,7 @@ namespace {
 
 constexpr std::uint32_t kVertsPerFrame = 8192u;
 constexpr std::uint32_t kFrameSlots = 2u;
-constexpr std::size_t kMaxCtrTextures = 40u;
+constexpr std::size_t kMaxCtrTextures = 64u;
 constexpr std::size_t kMinVramHeadroomBytes = 256u * 1024u;
 
 constexpr u32 kDisplayTransferFlags =
@@ -53,11 +53,60 @@ struct CachedCtrTex {
     bool valid{};
 };
 
-[[nodiscard]] std::uint32_t morton_8x8_offset(std::uint32_t x, std::uint32_t y) noexcept {
-    const std::uint32_t lx = x & 7u;
-    const std::uint32_t ly = y & 7u;
-    return (lx & 1u) | ((ly & 1u) << 1u) | ((lx & 2u) << 1u) |
-           ((ly & 2u) << 2u) | ((lx & 4u) << 2u) | ((ly & 4u) << 3u);
+struct MortonXY {
+    std::uint8_t x;
+    std::uint8_t y;
+};
+
+constexpr std::array<MortonXY, 64u> make_morton_inv_lut() noexcept {
+    std::array<MortonXY, 64u> lut{};
+    for (std::uint32_t y = 0; y < 8u; ++y) {
+        for (std::uint32_t x = 0; x < 8u; ++x) {
+            const std::uint32_t m = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) |
+                ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
+            lut[m] = {static_cast<std::uint8_t>(x), static_cast<std::uint8_t>(y)};
+        }
+    }
+    return lut;
+}
+
+constexpr auto kMortonInv = make_morton_inv_lut();
+
+[[nodiscard]] constexpr std::uint16_t next_pow2_min8(std::uint16_t v) noexcept {
+    std::uint16_t p = 8u;
+    while (p < v && p < 1024u) p <<= 1u;
+    return p;
+}
+
+[[nodiscard]] inline GPU_TEXCOLOR pick_ctr_tex_format(const gpu::TextureState &tex) noexcept {
+    if (tex.format == gpu::TextureFormat::Rgba5650) return GPU_RGB565;
+    if (tex.format == gpu::TextureFormat::Rgba5551) return GPU_RGBA5551;
+    if (tex.format == gpu::TextureFormat::Rgba4444) return GPU_RGBA4;
+    if (tex.format == gpu::TextureFormat::Rgba8888 && !tex.alpha_from_texture &&
+        static_cast<std::uint32_t>(tex.width) * tex.height >= 65536u) {
+        return GPU_RGB565;
+    }
+    if (tex.format == gpu::TextureFormat::Clut4 || tex.format == gpu::TextureFormat::Clut8 ||
+        tex.format == gpu::TextureFormat::Clut16) {
+        if (tex.clut_format == 0u) return GPU_RGB565;
+        if (tex.clut_format == 1u) return GPU_RGBA5551;
+        if (tex.clut_format == 2u) return GPU_RGBA4;
+    }
+    return GPU_RGBA8;
+}
+
+[[nodiscard]] inline std::uint16_t pack_ctr_565(std::uint32_t abgr) noexcept {
+    return static_cast<std::uint16_t>(((abgr & 0xF8u) << 8u) | ((abgr & 0xFC00u) >> 5u) | ((abgr >> 19u) & 0x1Fu));
+}
+
+[[nodiscard]] inline std::uint16_t pack_ctr_5551(std::uint32_t abgr) noexcept {
+    return static_cast<std::uint16_t>(
+        ((abgr & 0xF8u) << 8u) | ((abgr & 0xF800u) >> 5u) | ((abgr >> 18u) & 0x3Eu) | (abgr >> 31u));
+}
+
+[[nodiscard]] inline std::uint16_t pack_ctr_4444(std::uint32_t abgr) noexcept {
+    return static_cast<std::uint16_t>(
+        ((abgr & 0xF0u) << 8u) | ((abgr & 0xF000u) >> 4u) | ((abgr & 0xF00000u) >> 16u) | (abgr >> 28u));
 }
 
 [[nodiscard]] GPU_BLENDEQUATION map_blend_eq(std::uint32_t eq) noexcept {
@@ -132,18 +181,27 @@ struct CtrGpuBackend::Impl {
         std::uint16_t clut_mask{};
         gpu::TextureFormat format{};
         std::uint8_t swizzled{};
+        std::uint8_t alpha_from_tex{};
         std::uint8_t clut_format{};
         std::uint8_t clut_shift{};
         std::uint8_t clut_offset{};
         std::uint64_t key{};
+        CachedCtrTex *cached{};
     };
-    std::array<FrameTexMemo, 16u> frame_tex_memo{};
+    std::array<FrameTexMemo, 32u> frame_tex_memo{};
     std::size_t frame_tex_memo_count{};
+    std::size_t last_tex_memo_idx{};
+    std::size_t total_tex_bytes{};
     std::vector<std::uint32_t> raw_rgba;
+    std::uint8_t *staging_arena{};
+    std::size_t staging_cap{};
+    std::size_t staging_used{};
     std::vector<void *> pending_staging;
+    bool logged_tex_fail{};
     std::vector<CtrVertex> scratch_verts;
     // State cache & triangle batching for consecutive identical-state 2D quads.
     bool state_valid{};
+    std::uint8_t st_tev_stages{1u};
     std::uint32_t st_sx1{}, st_sy1{}, st_sx2{}, st_sy2{};
     bool st_through{};
     bool st_cull_en{};
@@ -199,7 +257,9 @@ struct CtrGpuBackend::Impl {
         C3D_CullFace(GPU_CULL_NONE);
         C3D_EarlyDepthTest(false, GPU_EARLYDEPTH_LEQUAL, 0);
         C3D_FragOpMode(GPU_FRAGOPMODE_GL);
+        C3D_TexEnvInit(C3D_GetTexEnv(1));
         state_valid = false;
+        st_tev_stages = 1u;
         batch_start = 0u;
         batch_count = 0u;
     }
@@ -215,71 +275,124 @@ struct CtrGpuBackend::Impl {
         if (in_frame) return;
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         free_pending_staging();
+        staging_used = 0u;
         C3D_FrameDrawOn(target);
         setup_pipeline_state();
         vbo_used = 0u;
         in_frame = true;
     }
 
+    void evict_oldest_texture() {
+        if (textures.empty()) return;
+        auto oldest = std::min_element(textures.begin(), textures.end(),
+            [](const auto &a, const auto &b) { return a.second.last_used < b.second.last_used; });
+        if (oldest == textures.end()) return;
+        if (st_tex == &oldest->second) {
+            flush_batch();
+            st_tex = nullptr;
+            state_valid = false;
+        }
+        if (oldest->second.byte_size <= total_tex_bytes) total_tex_bytes -= oldest->second.byte_size;
+        if (oldest->second.valid) C3D_TexDelete(&oldest->second.tex);
+        textures.erase(oldest);
+        frame_tex_memo_count = 0u;
+        last_tex_memo_idx = 0u;
+    }
+
     void evict_textures_if_needed(std::size_t needed_bytes) {
         while (!textures.empty() &&
-               (textures.size() >= kMaxCtrTextures || vramSpaceFree() < needed_bytes + kMinVramHeadroomBytes)) {
-            auto oldest = std::min_element(textures.begin(), textures.end(),
-                [](const auto &a, const auto &b) { return a.second.last_used < b.second.last_used; });
-            if (oldest == textures.end()) break;
-            if (oldest->second.valid) C3D_TexDelete(&oldest->second.tex);
-            textures.erase(oldest);
+               (textures.size() >= kMaxCtrTextures ||
+                total_tex_bytes + needed_bytes > 4u * 1024u * 1024u ||
+                vramSpaceFree() < needed_bytes + kMinVramHeadroomBytes)) {
+            evict_oldest_texture();
         }
     }
 
     const CachedCtrTex *fetch_texture(const psprecomp::GuestMemory &memory, const gpu::TextureState &tex) {
         if (!tex.enabled || tex.width == 0u || tex.height == 0u || tex.address == 0u) return nullptr;
         ++prof_tex_lookups;
-        std::uint64_t key = 0u;
-        bool memo_hit = false;
-        for (std::size_t mi = 0; mi < frame_tex_memo_count; ++mi) {
-            const auto &m = frame_tex_memo[mi];
-            if (m.address == tex.address && m.clut_address == tex.clut_address &&
+        const std::uint8_t swiz = tex.swizzled ? 1u : 0u;
+        const std::uint8_t tcc = tex.alpha_from_texture ? 1u : 0u;
+        const auto match_memo = [&](const FrameTexMemo &m) noexcept -> bool {
+            return m.address == tex.address && m.clut_address == tex.clut_address &&
                 m.width == tex.width && m.height == tex.height && m.buffer_width == tex.buffer_width &&
-                m.format == tex.format && m.swizzled == (tex.swizzled ? 1u : 0u) &&
+                m.format == tex.format && m.swizzled == swiz && m.alpha_from_tex == tcc &&
                 m.clut_format == tex.clut_format && m.clut_shift == tex.clut_shift &&
-                m.clut_mask == tex.clut_mask && m.clut_offset == tex.clut_offset) {
-                key = m.key;
-                memo_hit = true;
+                m.clut_mask == tex.clut_mask && m.clut_offset == tex.clut_offset;
+        };
+        if (last_tex_memo_idx < frame_tex_memo_count) {
+            const auto &m = frame_tex_memo[last_tex_memo_idx];
+            if (match_memo(m) && m.cached != nullptr) {
+                m.cached->last_used = ++serial;
+                return m.cached;
+            }
+        }
+        std::uint64_t key = 0u;
+        std::size_t memo_slot = frame_tex_memo.size();
+        for (std::size_t mi = 0; mi < frame_tex_memo_count; ++mi) {
+            if (match_memo(frame_tex_memo[mi])) {
+                memo_slot = mi;
+                last_tex_memo_idx = mi;
+                if (frame_tex_memo[mi].cached != nullptr) {
+                    frame_tex_memo[mi].cached->last_used = ++serial;
+                    return frame_tex_memo[mi].cached;
+                }
+                key = frame_tex_memo[mi].key;
                 break;
             }
         }
-        if (!memo_hit) {
+        const GPU_TEXCOLOR ctr_fmt = pick_ctr_tex_format(tex);
+        if (memo_slot >= frame_tex_memo.size()) {
             const u64 t0 = svcGetSystemTick();
             key = gpu::texture_key(memory, tex);
+            if (tex.format == gpu::TextureFormat::Rgba8888 && ctr_fmt == GPU_RGB565) key ^= 0x56508888ull;
             prof_hash_ticks += (svcGetSystemTick() - t0);
             if (frame_tex_memo_count < frame_tex_memo.size()) {
-                frame_tex_memo[frame_tex_memo_count++] = FrameTexMemo{
+                memo_slot = frame_tex_memo_count++;
+                last_tex_memo_idx = memo_slot;
+                frame_tex_memo[memo_slot] = FrameTexMemo{
                     tex.address, tex.clut_address, tex.width, tex.height,
                     static_cast<std::uint16_t>(tex.buffer_width),
                     static_cast<std::uint16_t>(tex.clut_mask), tex.format,
-                    static_cast<std::uint8_t>(tex.swizzled ? 1u : 0u),
+                    swiz, tcc,
                     static_cast<std::uint8_t>(tex.clut_format),
                     static_cast<std::uint8_t>(tex.clut_shift),
-                    static_cast<std::uint8_t>(tex.clut_offset), key};
+                    static_cast<std::uint8_t>(tex.clut_offset), key, nullptr};
             }
         }
         ++serial;
         if (auto it = textures.find(key); it != textures.end()) {
             it->second.last_used = serial;
+            if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = &it->second;
             return &it->second;
         }
         ++prof_tex_misses;
-        const u64 t2 = svcGetSystemTick();
-        if (!gpu::decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
-        const u64 t3 = svcGetSystemTick();
-        prof_dec_ticks += (t3 - t2);
 
         const std::uint16_t orig_w = tex.width;
         const std::uint16_t orig_h = tex.height;
-        const std::uint16_t hw_w = std::max<std::uint16_t>(8u, orig_w);
-        const std::uint16_t hw_h = std::max<std::uint16_t>(8u, orig_h);
-        const std::size_t tex_bytes = static_cast<std::size_t>(hw_w) * hw_h * 4u;
+        const std::uint16_t hw_w = next_pow2_min8(orig_w);
+        const std::uint16_t hw_h = next_pow2_min8(orig_h);
+        const std::uint32_t *direct_src = nullptr;
+        std::uint32_t src_stride = orig_w;
+        if (tex.format == gpu::TextureFormat::Rgba8888 && !tex.swizzled) {
+            src_stride = tex.buffer_width != 0u ? tex.buffer_width : orig_w;
+            if (src_stride >= orig_w) {
+                const std::size_t need_bytes = static_cast<std::size_t>(src_stride) * orig_h * 4u;
+                if (memory.contains(tex.address, need_bytes)) {
+                    direct_src = reinterpret_cast<const std::uint32_t *>(memory.raw_pointer(tex.address, need_bytes));
+                }
+            }
+        }
+        const u64 t2 = svcGetSystemTick();
+        if (direct_src == nullptr) {
+            if (!gpu::decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
+            src_stride = orig_w;
+        }
+        const u64 t3 = svcGetSystemTick();
+        prof_dec_ticks += (t3 - t2);
+
+        const std::size_t bpp = (ctr_fmt == GPU_RGBA8) ? 4u : 2u;
+        const std::size_t tex_bytes = static_cast<std::size_t>(hw_w) * hw_h * bpp;
 
         evict_textures_if_needed(tex_bytes);
 
@@ -291,55 +404,131 @@ struct CtrGpuBackend::Impl {
         entry.byte_size = tex_bytes;
         entry.last_used = serial;
 
-        const bool on_vram = vramSpaceFree() >= tex_bytes + kMinVramHeadroomBytes;
-        const bool ok = on_vram
-            ? C3D_TexInitVRAM(&entry.tex, hw_w, hw_h, GPU_RGBA8)
-            : C3D_TexInit(&entry.tex, hw_w, hw_h, GPU_RGBA8);
-        if (!ok) return nullptr;
+        bool on_vram = vramSpaceFree() >= tex_bytes + kMinVramHeadroomBytes;
+        bool ok = on_vram
+            ? C3D_TexInitVRAM(&entry.tex, hw_w, hw_h, ctr_fmt)
+            : C3D_TexInit(&entry.tex, hw_w, hw_h, ctr_fmt);
+        while (!ok && on_vram && !textures.empty()) {
+            // VRAM is split across two 3 MiB banks; evict oldest until a bank has a contiguous block.
+            evict_oldest_texture();
+            ok = C3D_TexInitVRAM(&entry.tex, hw_w, hw_h, ctr_fmt);
+        }
+        if (!ok && on_vram) {
+            on_vram = false;
+            ok = C3D_TexInit(&entry.tex, hw_w, hw_h, ctr_fmt);
+        }
+        if (!ok) {
+            if (!logged_tex_fail) {
+                logged_tex_fail = true;
+                char msg[160];
+                std::snprintf(msg, sizeof(msg), "[3ds-gpu] TexInit failed (%ux%u psp_fmt=%d swiz=%u tcc=%u ctr_fmt=%d vram=%luK lin=%luK)",
+                    orig_w, orig_h, static_cast<int>(tex.format), swiz, tcc, static_cast<int>(ctr_fmt),
+                    static_cast<unsigned long>(vramSpaceFree() / 1024u),
+                    static_cast<unsigned long>(linearSpaceFree() / 1024u));
+                ctr_host_log(msg);
+            }
+            return nullptr;
+        }
         entry.valid = true;
 
-        std::uint32_t *dst_buf = on_vram
-            ? static_cast<std::uint32_t *>(linearAlloc(tex_bytes))
-            : static_cast<std::uint32_t *>(entry.tex.data);
-        if (dst_buf == nullptr && on_vram && in_frame && !pending_staging.empty()) {
-            // Too many new VRAM textures uploaded in one frame: flush queued transfers & retry.
-            flush_batch();
-            if (vbo != nullptr && vbo_used > 0u) {
-                GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+        void *dst_raw = nullptr;
+        bool staged_in_arena = false;
+        const std::size_t aligned_bytes = (tex_bytes + 15u) & ~std::size_t{15u};
+        if (!on_vram) {
+            dst_raw = entry.tex.data;
+        } else if (staging_arena != nullptr && aligned_bytes <= staging_cap) {
+            if (in_frame && staging_used + aligned_bytes > staging_cap) {
+                flush_batch();
+                if (vbo != nullptr && vbo_used > 0u) {
+                    GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+                }
+                C3D_FrameEnd(0);
+                frame_slot = (frame_slot + 1u) % kFrameSlots;
+                in_frame = false;
+                ensure_frame();
             }
-            C3D_FrameEnd(0);
-            frame_slot = (frame_slot + 1u) % kFrameSlots;
-            in_frame = false;
-            ensure_frame();
-            dst_buf = static_cast<std::uint32_t *>(linearAlloc(tex_bytes));
+            if (staging_used + aligned_bytes <= staging_cap) {
+                dst_raw = staging_arena + staging_used;
+                staging_used += aligned_bytes;
+                staged_in_arena = true;
+            }
+        } else {
+            dst_raw = linearAlloc(tex_bytes);
+            if (dst_raw == nullptr && in_frame && !pending_staging.empty()) {
+                flush_batch();
+                if (vbo != nullptr && vbo_used > 0u) {
+                    GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+                }
+                C3D_FrameEnd(0);
+                frame_slot = (frame_slot + 1u) % kFrameSlots;
+                in_frame = false;
+                ensure_frame();
+                dst_raw = linearAlloc(tex_bytes);
+            }
         }
-        if (dst_buf == nullptr) {
+        if (dst_raw == nullptr) {
+            if (!logged_tex_fail) {
+                logged_tex_fail = true;
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "[3ds-gpu] staging failed (%luK lin=%luK arena=%lu/%luK)",
+                    static_cast<unsigned long>(tex_bytes / 1024u),
+                    static_cast<unsigned long>(linearSpaceFree() / 1024u),
+                    static_cast<unsigned long>(staging_used / 1024u),
+                    static_cast<unsigned long>(staging_cap / 1024u));
+                ctr_host_log(msg);
+            }
             C3D_TexDelete(&entry.tex);
             return nullptr;
         }
+        const std::uint32_t *src_pixels = direct_src != nullptr ? direct_src : raw_rgba.data();
         const std::uint32_t tiles_x = hw_w >> 3u;
-        for (std::uint32_t y = 0; y < hw_h; ++y) {
-            const std::uint32_t flipped_psp_y = (hw_h - 1u - y) < orig_h ? (hw_h - 1u - y) : (orig_h - 1u);
-            const std::uint32_t *src_row = raw_rgba.data() + static_cast<std::size_t>(flipped_psp_y) * orig_w;
-            const std::uint32_t ty = y >> 3u;
-            for (std::uint32_t x = 0; x < hw_w; ++x) {
-                const std::uint32_t sx = x < orig_w ? x : (orig_w - 1u);
-                const std::uint32_t px = src_row[sx];
-                const std::uint32_t tile_idx = (ty * tiles_x + (x >> 3u)) * 64u + morton_8x8_offset(x, y);
-                // PICA200 GPU_RGBA8 byte order: [A, B, G, R] -> 0xRRGGBBAA on little-endian ARM.
-                dst_buf[tile_idx] = __builtin_bswap32(px);
+        const std::uint32_t tiles_y = hw_h >> 3u;
+        const auto tile_pack = [&](auto pack_fn, auto *out_ptr) {
+            for (std::uint32_t ty = 0; ty < tiles_y; ++ty) {
+                const std::uint32_t *row_ptrs[8];
+                for (std::uint32_t ly = 0; ly < 8u; ++ly) {
+                    const std::uint32_t ry = hw_h - 1u - ((ty << 3u) + ly);
+                    const std::uint32_t psp_y = (ry < orig_h) ? ry : (orig_h - 1u);
+                    row_ptrs[ly] = src_pixels + static_cast<std::size_t>(psp_y) * src_stride;
+                }
+                for (std::uint32_t tx = 0; tx < tiles_x; ++tx) {
+                    const std::uint32_t x0 = tx << 3u;
+                    if (x0 + 8u <= orig_w) {
+                        for (std::uint32_t m = 0; m < 64u; ++m) {
+                            const auto [lx, ly] = kMortonInv[m];
+                            *out_ptr++ = pack_fn(row_ptrs[ly][x0 + lx]);
+                        }
+                    } else {
+                        for (std::uint32_t m = 0; m < 64u; ++m) {
+                            const auto [lx, ly] = kMortonInv[m];
+                            const std::uint32_t sx = (x0 + lx < orig_w) ? (x0 + lx) : (orig_w - 1u);
+                            *out_ptr++ = pack_fn(row_ptrs[ly][sx]);
+                        }
+                    }
+                }
             }
+        };
+
+        if (ctr_fmt == GPU_RGB565) {
+            tile_pack(pack_ctr_565, static_cast<std::uint16_t *>(dst_raw));
+        } else if (ctr_fmt == GPU_RGBA5551) {
+            tile_pack(pack_ctr_5551, static_cast<std::uint16_t *>(dst_raw));
+        } else if (ctr_fmt == GPU_RGBA4) {
+            tile_pack(pack_ctr_4444, static_cast<std::uint16_t *>(dst_raw));
+        } else {
+            tile_pack([](std::uint32_t px) noexcept { return __builtin_bswap32(px); },
+                static_cast<std::uint32_t *>(dst_raw));
         }
 
         if (on_vram) {
-            GSPGPU_FlushDataCache(dst_buf, static_cast<u32>(tex_bytes));
-            C3D_TexUpload(&entry.tex, dst_buf);
-            if (in_frame) {
-                // C3D_SyncTextureCopy defers GX_TextureCopy until C3D_FrameEnd when in_frame is true;
-                // keep staging alive until the next C3D_FrameBegin(C3D_FRAME_SYNCDRAW) completes.
-                pending_staging.push_back(dst_buf);
-            } else {
-                linearFree(dst_buf);
+            GSPGPU_FlushDataCache(dst_raw, static_cast<u32>(tex_bytes));
+            C3D_TexUpload(&entry.tex, dst_raw);
+            if (!staged_in_arena) {
+                if (in_frame) {
+                    pending_staging.push_back(dst_raw);
+                } else {
+                    linearFree(dst_raw);
+                }
             }
         } else {
             GSPGPU_FlushDataCache(entry.tex.data, static_cast<u32>(tex_bytes));
@@ -347,11 +536,14 @@ struct CtrGpuBackend::Impl {
         C3D_TexFlush(&entry.tex);
         prof_morton_ticks += (svcGetSystemTick() - t3);
 
-        return &textures.emplace(key, entry).first->second;
+        total_tex_bytes += tex_bytes;
+        CachedCtrTex *inserted = &textures.emplace(key, entry).first->second;
+        if (memo_slot < frame_tex_memo_count) frame_tex_memo[memo_slot].cached = inserted;
+        return inserted;
     }
 
-    void emit_vertices(GPU_Primitive_t prim, const CtrVertex *verts, std::uint32_t count) {
-        if (count == 0u || vbo == nullptr) return;
+    CtrVertex *reserve_vbo(std::uint32_t count, std::uint32_t &out_base) {
+        if (count == 0u || vbo == nullptr) return nullptr;
         if (vbo_used + count > verts_per_frame) {
             flush_batch();
             GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
@@ -359,11 +551,14 @@ struct CtrGpuBackend::Impl {
             frame_slot = (frame_slot + 1u) % kFrameSlots;
             in_frame = false;
             ensure_frame();
-            if (count > verts_per_frame) return;
+            if (count > verts_per_frame) return nullptr;
         }
-        const std::uint32_t base = frame_slot * verts_per_frame + vbo_used;
-        std::memcpy(vbo + base, verts, static_cast<std::size_t>(count) * sizeof(CtrVertex));
+        out_base = frame_slot * verts_per_frame + vbo_used;
         vbo_used += count;
+        return vbo + out_base;
+    }
+
+    void submit_vbo(GPU_Primitive_t prim, std::uint32_t base, std::uint32_t count) {
         if (prim == GPU_TRIANGLES) {
             if (batch_count == 0u) {
                 batch_start = base;
@@ -379,6 +574,14 @@ struct CtrGpuBackend::Impl {
             flush_batch();
             C3D_DrawArrays(prim, static_cast<int>(base), static_cast<int>(count));
         }
+    }
+
+    void emit_vertices(GPU_Primitive_t prim, const CtrVertex *verts, std::uint32_t count) {
+        std::uint32_t base = 0u;
+        CtrVertex *dst = reserve_vbo(count, base);
+        if (dst == nullptr) return;
+        std::memcpy(dst, verts, static_cast<std::size_t>(count) * sizeof(CtrVertex));
+        submit_vbo(prim, base, count);
     }
 };
 
@@ -457,6 +660,14 @@ bool CtrGpuBackend::initialize() {
         return false;
     }
 
+    for (std::size_t cap : std::array<std::size_t, 3>{1536u * 1024u, 1024u * 1024u, 512u * 1024u}) {
+        impl->staging_arena = static_cast<std::uint8_t *>(linearAlloc(cap));
+        if (impl->staging_arena != nullptr) {
+            impl->staging_cap = cap;
+            break;
+        }
+    }
+
     if (C3D_TexInitVRAM(&impl->white_tex, 8, 8, GPU_RGBA8)) {
         if (auto *st = static_cast<std::uint32_t *>(linearAlloc(64u * 4u))) {
             impl->white_tex_valid = true;
@@ -502,6 +713,10 @@ void CtrGpuBackend::shutdown() {
     impl_->textures.clear();
     if (impl_->white_tex_valid) C3D_TexDelete(&impl_->white_tex);
     impl_->free_pending_staging();
+    if (impl_->staging_arena != nullptr) {
+        linearFree(impl_->staging_arena);
+        impl_->staging_arena = nullptr;
+    }
     if (impl_->vbo != nullptr) linearFree(impl_->vbo);
     shaderProgramFree(&impl_->program);
     if (impl_->dvlb != nullptr) DVLB_Free(impl_->dvlb);
@@ -512,7 +727,10 @@ void CtrGpuBackend::shutdown() {
 }
 
 void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &memory, const gpu::BlockTransfer &transfer) {
-    if (impl_ != nullptr) impl_->frame_tex_memo_count = 0u;
+    if (impl_ != nullptr) {
+        impl_->frame_tex_memo_count = 0u;
+        impl_->last_tex_memo_idx = 0u;
+    }
     if (transfer.width == 0u || transfer.height == 0u || transfer.bytes_per_pixel == 0u) return;
     const std::uint32_t bpp = transfer.bytes_per_pixel;
     for (std::uint32_t y = 0; y < transfer.height; ++y) {
@@ -576,19 +794,22 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
     const CachedCtrTex *tex = (!call.clear_mode && call.texture.enabled) ? impl_->fetch_texture(memory, call.texture) : nullptr;
     const std::uint8_t want_mag = (tex != nullptr && call.texture.mag_filter) ? 1u : 0u;
     const std::uint8_t want_min = (tex != nullptr && (call.texture.min_filter & 1u)) ? 1u : 0u;
-    const std::uint8_t want_ws = (tex != nullptr && call.texture.wrap_s == 1u) ? 1u : 0u;
-    const std::uint8_t want_wt = (tex != nullptr && call.texture.wrap_t == 1u) ? 1u : 0u;
+    const std::uint8_t want_ws = (tex != nullptr && (call.texture.wrap_s == 1u || tex->orig_w != tex->hw_w)) ? 1u : 0u;
+    const std::uint8_t want_wt = (tex != nullptr && (call.texture.wrap_t == 1u || tex->orig_h != tex->hw_h)) ? 1u : 0u;
 
     float want_su = 1.0f, want_sv = 1.0f, want_ou = 0.0f, want_ov = 0.0f;
     if (call.through && tex != nullptr) {
         want_su = 1.0f / static_cast<float>(tex->hw_w);
         want_sv = 1.0f / static_cast<float>(tex->hw_h);
-        want_ov = 1.0f - static_cast<float>(tex->orig_h) / static_cast<float>(tex->hw_h);
     } else if (!call.through) {
-        want_su = call.texture.scale_u;
-        want_sv = call.texture.scale_v;
-        want_ou = call.texture.offset_u;
-        want_ov = call.texture.offset_v;
+        const float rx = (tex != nullptr && tex->orig_w != tex->hw_w)
+            ? (static_cast<float>(tex->orig_w) / static_cast<float>(tex->hw_w)) : 1.0f;
+        const float ry = (tex != nullptr && tex->orig_h != tex->hw_h)
+            ? (static_cast<float>(tex->orig_h) / static_cast<float>(tex->hw_h)) : 1.0f;
+        want_su = call.texture.scale_u * rx;
+        want_sv = call.texture.scale_v * ry;
+        want_ou = call.texture.offset_u * rx;
+        want_ov = call.texture.offset_v * ry;
     }
 
     const std::uint8_t want_tfn = static_cast<std::uint8_t>(call.texture.function);
@@ -708,6 +929,7 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
     if (env_changed) {
         C3D_TexEnv *env = C3D_GetTexEnv(0);
         C3D_TexEnvInit(env);
+        std::uint8_t stages = 1u;
         if (call.clear_mode || tex == nullptr) {
             C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
             C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
@@ -726,9 +948,11 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
                 C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
                 break;
-            case 2u:
-                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD);
+            case 2u: {
+                // PSP GE BLEND: out.rgb = primary.rgb * (1 - tex0.rgb) + tex0.rgb
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_PRIMARY_COLOR, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+                C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
                 if (tcc) {
                     C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                     C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
@@ -736,7 +960,15 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
                     C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                     C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
                 }
+                C3D_TexEnv *env1 = C3D_GetTexEnv(1);
+                C3D_TexEnvInit(env1);
+                C3D_TexEnvSrc(env1, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env1, C3D_RGB, GPU_ADD);
+                C3D_TexEnvSrc(env1, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+                C3D_TexEnvFunc(env1, C3D_Alpha, GPU_REPLACE);
+                stages = 2u;
                 break;
+            }
             case 3u:
                 C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
@@ -757,6 +989,10 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
                 break;
             }
         }
+        if (stages == 1u && impl_->st_tev_stages != 1u) {
+            C3D_TexEnvInit(C3D_GetTexEnv(1));
+        }
+        impl_->st_tev_stages = stages;
         impl_->st_tfn = want_tfn;
         impl_->st_tcc = want_tcc;
     }
@@ -776,7 +1012,7 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
             C3D_AlphaTest(call.alpha_test.enabled, map_test_func(call.alpha_test.function), want_aref);
             if (call.blend.enabled) {
                 if (call.blend.source_factor == 10u || call.blend.destination_factor == 10u) {
-                    C3D_BlendingColor(__builtin_bswap32(want_bfix | 0xFF000000u));
+                    C3D_BlendingColor(want_bfix | 0xFF000000u);
                 }
                 C3D_AlphaBlend(map_blend_eq(call.blend.equation), GPU_BLEND_ADD,
                     map_blend_factor(call.blend.source_factor, true),
@@ -802,29 +1038,34 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
     }
     impl_->state_valid = true;
 
+    const bool use_vtx_col = (call.has_vertex_color || call.clear_mode);
     const std::size_t count = call.indices.empty() ? call.vertices.size() : call.indices.size();
     const auto make_vert = [&](std::size_t idx) -> CtrVertex {
         const std::size_t vi = call.indices.empty() ? idx : call.indices[idx];
         const gpu::Vertex &s = call.vertices[std::min(vi, call.vertices.size() - 1u)];
-        const std::uint32_t col = (call.has_vertex_color || call.clear_mode) ? s.color : call.material_color;
+        const std::uint32_t col = use_vtx_col ? s.color : call.material_color;
         return CtrVertex{s.position[0], s.position[1], s.position[2], s.texcoord[0], s.texcoord[1], col};
     };
 
-    impl_->scratch_verts.clear();
     switch (call.primitive) {
     case gpu::PrimitiveType::TriangleStrip:
         if (count == 4u && (call.through || !call.culling_enabled)) {
-            const CtrVertex v0 = make_vert(0u);
-            const CtrVertex v1 = make_vert(1u);
-            const CtrVertex v2 = make_vert(2u);
-            const CtrVertex v3 = make_vert(3u);
-            const CtrVertex quad[6] = {v0, v1, v2, v2, v1, v3};
-            impl_->emit_vertices(GPU_TRIANGLES, quad, 6u);
+            std::uint32_t base = 0u;
+            if (CtrVertex *dst = impl_->reserve_vbo(6u, base)) {
+                const CtrVertex v0 = make_vert(0u);
+                const CtrVertex v1 = make_vert(1u);
+                const CtrVertex v2 = make_vert(2u);
+                const CtrVertex v3 = make_vert(3u);
+                dst[0] = v0; dst[1] = v1; dst[2] = v2;
+                dst[3] = v2; dst[4] = v1; dst[5] = v3;
+                impl_->submit_vbo(GPU_TRIANGLES, base, 6u);
+            }
             break;
         }
         [[fallthrough]];
     case gpu::PrimitiveType::Triangles:
     case gpu::PrimitiveType::TriangleFan: {
+        impl_->scratch_verts.clear();
         impl_->scratch_verts.reserve(count);
         for (std::size_t i = 0; i < count; ++i) impl_->scratch_verts.push_back(make_vert(i));
         const GPU_Primitive_t prim = call.primitive == gpu::PrimitiveType::Triangles ? GPU_TRIANGLES
@@ -834,27 +1075,28 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
         break;
     }
     case gpu::PrimitiveType::Sprites: {
-        impl_->scratch_verts.reserve((count / 2u) * 6u);
-        for (std::size_t i = 0; i + 1u < count; i += 2u) {
-            const CtrVertex a = make_vert(i);
-            const CtrVertex b = make_vert(i + 1u);
-            const CtrVertex tl{a.x, a.y, b.z, a.u, a.v, b.abgr};
-            const CtrVertex tr{b.x, a.y, b.z, b.u, a.v, b.abgr};
-            const CtrVertex bl{a.x, b.y, b.z, a.u, b.v, b.abgr};
-            const CtrVertex br{b.x, b.y, b.z, b.u, b.v, b.abgr};
-            impl_->scratch_verts.push_back(tl);
-            impl_->scratch_verts.push_back(tr);
-            impl_->scratch_verts.push_back(bl);
-            impl_->scratch_verts.push_back(tr);
-            impl_->scratch_verts.push_back(br);
-            impl_->scratch_verts.push_back(bl);
+        const std::uint32_t num_quads = static_cast<std::uint32_t>(count / 2u);
+        const std::uint32_t total_verts = num_quads * 6u;
+        std::uint32_t base = 0u;
+        if (CtrVertex *dst = impl_->reserve_vbo(total_verts, base)) {
+            for (std::size_t i = 0; i + 1u < count; i += 2u) {
+                const CtrVertex a = make_vert(i);
+                const CtrVertex b = make_vert(i + 1u);
+                const CtrVertex tl{a.x, a.y, b.z, a.u, a.v, b.abgr};
+                const CtrVertex tr{b.x, a.y, b.z, b.u, a.v, b.abgr};
+                const CtrVertex bl{a.x, b.y, b.z, a.u, b.v, b.abgr};
+                const CtrVertex br{b.x, b.y, b.z, b.u, b.v, b.abgr};
+                dst[0] = tl; dst[1] = tr; dst[2] = bl;
+                dst[3] = tr; dst[4] = br; dst[5] = bl;
+                dst += 6;
+            }
+            impl_->submit_vbo(GPU_TRIANGLES, base, total_verts);
         }
-        impl_->emit_vertices(GPU_TRIANGLES, impl_->scratch_verts.data(),
-            static_cast<std::uint32_t>(impl_->scratch_verts.size()));
         break;
     }
     case gpu::PrimitiveType::Lines:
     case gpu::PrimitiveType::LineStrip: {
+        impl_->scratch_verts.clear();
         const std::size_t step = (call.primitive == gpu::PrimitiveType::Lines) ? 2u : 1u;
         impl_->scratch_verts.reserve(count * 6u);
         for (std::size_t i = 0; i + 1u < count; i += step) {
@@ -867,8 +1109,8 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
             const float ny = len > 1e-4f ? (dx / len) * 0.6f : 0.0f;
             const CtrVertex p0{a.x - nx, a.y - ny, a.z, a.u, a.v, a.abgr};
             const CtrVertex p1{a.x + nx, a.y + ny, a.z, a.u, a.v, a.abgr};
-            const CtrVertex p2{b.x - nx, b.y - ny, b.z, b.u, b.v, b.abgr};
-            const CtrVertex p3{b.x + nx, b.y + ny, b.z, b.u, b.v, b.abgr};
+            const CtrVertex p2{b.x - nx, b.y - ny, b.z, b.u, b.v, a.abgr};
+            const CtrVertex p3{b.x + nx, b.y + ny, b.z, b.u, b.v, a.abgr};
             impl_->scratch_verts.push_back(p0);
             impl_->scratch_verts.push_back(p1);
             impl_->scratch_verts.push_back(p2);
@@ -894,6 +1136,7 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
     }
     const u64 tp0 = svcGetSystemTick();
     impl_->frame_tex_memo_count = 0u;
+    impl_->last_tex_memo_idx = 0u;
     if (impl_->in_frame) {
         impl_->flush_batch();
         if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {
@@ -905,7 +1148,7 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
         impl_->in_frame = false;
     }
     impl_->prof_present_ticks += (svcGetSystemTick() - tp0);
-    if ((++impl_->prof_frames % 60u) == 0u && impl_->prof_frames <= 780u) {
+    if ((++impl_->prof_frames % 60u) == 0u && impl_->prof_frames <= 1800u) {
         static const bool s_diag = []() {
             if (std::FILE *t = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) { std::fclose(t); return true; }
             return false;
