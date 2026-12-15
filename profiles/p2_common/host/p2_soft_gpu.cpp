@@ -396,10 +396,19 @@ inline void shade_pixel_t(const TargetSurfaceT &surf, const gpu::DrawCall &call,
 
 } // namespace
 
-SoftwareGpu::SoftwareGpu() : depth_buffer_(kDepthStride * kDepthHeight, 0xFFFFu) {}
+SoftwareGpu::SoftwareGpu() = default;
+
+void SoftwareGpu::set_rasterize(bool enabled) {
+    rasterize_ = enabled;
+    if (!enabled) {
+        std::vector<std::uint16_t>().swap(depth_buffer_);
+        std::vector<ScreenVertex>().swap(screen_verts_);
+        textures_.clear();
+    }
+}
 
 void SoftwareGpu::attach(psprecomp::GuestMemory &memory, bool rasterize) {
-    rasterize_ = rasterize;
+    set_rasterize(rasterize);
     ge_.set_transfer_sink([this, &memory](const gpu::BlockTransfer &transfer) { apply_transfer(memory, transfer); });
     ge_.set_draw_sink([this, &memory](const gpu::DrawCall &call) {
         if (rasterize_) apply_draw(memory, call);
@@ -934,6 +943,10 @@ void SoftwareGpu::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCall
             static_cast<float>((color_word >> 16u) & 0xFFu),
             static_cast<float>((color_word >> 24u) & 0xFFu),
         };
+    }
+
+    if (depth_buffer_.size() < kDepthStride * kDepthHeight) {
+        depth_buffer_.assign(kDepthStride * kDepthHeight, 0xFFFFu);
     }
 
     TargetSurface surf;

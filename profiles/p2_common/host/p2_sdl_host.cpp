@@ -1,6 +1,8 @@
 #include "p2_frame_timing.hpp"
 #include "p2_sdl_host.hpp"
+#if !defined(__3DS__)
 #include "p2_discord_rpc.hpp"
+#endif
 #include "p2_hle.hpp"
 #include "p2_kernel.hpp"
 #include "p2_prompt_glyphs.hpp"
@@ -677,6 +679,7 @@ void SdlHost::apply_framerate_setting() {
 
 void SdlHost::install_gpu_sinks() {
     if (memory_ == nullptr) return;
+#if !defined(__3DS__)
     if (active_backend_ == 1 && d3d11_gpu_.active()) {
         gpu_.set_rasterize(false);
         gpu_.ge().set_draw_sink([this](const gpu::DrawCall &call) {
@@ -701,14 +704,15 @@ void SdlHost::install_gpu_sinks() {
                 sdl_gpu_.apply_transfer(*memory_, transfer);
             }
         });
-    } else if (active_backend_ == 4 && ctr_gpu_.active()) {
+    } else
+#endif
+    if (active_backend_ == 4 && ctr_gpu_.active()) {
         gpu_.set_rasterize(false);
         gpu_.ge().set_draw_sink([this](const gpu::DrawCall &call) {
             if (memory_ != nullptr) ctr_gpu_.apply_draw(*memory_, call);
         });
         gpu_.ge().set_transfer_sink([this](const gpu::BlockTransfer &transfer) {
             if (memory_ != nullptr) {
-                gpu_.apply_transfer(*memory_, transfer);
                 ctr_gpu_.apply_transfer(*memory_, transfer);
             }
         });
@@ -1039,6 +1043,7 @@ void SdlHost::service_top_level_step(psprecomp::Runtime &rt) {
                 ring.fade_gain = 0.0f;
             }
         }
+#if !defined(__3DS__)
         std::uint32_t fb_addr = 0u, stride = 0u, format = 0u;
         current_display_mode(fb_addr, stride, format);
         if (fb_addr != 0u && stride != 0u) {
@@ -1049,6 +1054,7 @@ void SdlHost::service_top_level_step(psprecomp::Runtime &rt) {
             have_prev_frame_ = false;
             have_latched_scene_ = true;
         }
+#endif
         if (log_display_) std::cout << "[savestate] resumed " << kind_label << std::endl;
         restored_from_state_ = true;
         restored_vblank_base_ = info.vblank_count;
@@ -1340,7 +1346,9 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
 void SdlHost::shutdown() {
     kernel().set_display_tick_callback({});
     save_config();
+#if !defined(__3DS__)
     discord_presence().shutdown();
+#endif
     input_.shutdown();
     active_backend_ = 0;
     backend_initialized_ = false;
@@ -1351,10 +1359,12 @@ void SdlHost::shutdown() {
     have_prev_frame_ = false;
     last_hw_dump_frame_ = 0u;
     frame_rgba_.clear();
+#if !defined(__3DS__)
     latched_frame_rgba_.clear();
     prev_frame_rgba_.clear();
     d3d11_gpu_.shutdown();
     sdl_gpu_.shutdown();
+#endif
 #if defined(__3DS__)
     ctr_gpu_.shutdown();
     ctr_host_shutdown();
@@ -2343,6 +2353,9 @@ void SdlHost::maybe_dump_frame(std::size_t non_black_pixels) {
 }
 
 void SdlHost::maybe_dump_hw_frame() {
+#if defined(__3DS__)
+    return;
+#else
     if (dump_frame_path_.empty() || active_backend_ == 0 || last_hw_dump_frame_ == presented_frames_) return;
     const std::string path = frame_dump_path();
     if (path.empty()) return;
@@ -2370,6 +2383,7 @@ void SdlHost::maybe_dump_hw_frame() {
                   << presented_frames_ << " (" << bw << "x" << bh << ") to " << path
                   << " (non_black=" << non_black << ")\n";
     }
+#endif
 }
 
 void SdlHost::render_overlay(int backend_kind) {
@@ -2964,6 +2978,13 @@ bool SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
 }
 
 bool SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync, bool scheduled) {
+#if defined(__3DS__)
+    (void)interp_t;
+    (void)frame_gen_mode;
+    (void)allow_vsync;
+    (void)scheduled;
+    return false;
+#else
     if (active_backend_ >= 2) {
         sdl_gpu_.render_scene_pass(interp_t, frame_gen_mode);
         render_overlay(2);
@@ -2976,6 +2997,7 @@ bool SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode, bool all
     maybe_dump_hw_frame();
     const FrameTiming timing(TimingPhase::Present);
     return d3d11_gpu_.present(allow_vsync, scheduled);
+#endif
 }
 
 void SdlHost::record_display_frame(bool submitted) {
@@ -3005,6 +3027,11 @@ void SdlHost::record_display_frame(bool submitted) {
 }
 
 void SdlHost::emit_display_frame(float interpolation, bool allow_vsync, bool scheduled) {
+#if defined(__3DS__)
+    (void)interpolation;
+    (void)allow_vsync;
+    (void)scheduled;
+#else
     const FrameTiming timing(TimingPhase::Render);
     if (active_backend_ != 0) {
         record_display_frame(render_and_present_hw(interpolation, settings_.frame_gen, allow_vsync, scheduled));
@@ -3023,6 +3050,7 @@ void SdlHost::emit_display_frame(float interpolation, bool allow_vsync, bool sch
         }
         record_display_frame(render_and_present_pixels(pixels));
     }
+#endif
 }
 
 std::optional<DisplaySchedule::Time> SdlHost::service_display_tick() {

@@ -11,9 +11,9 @@
 #include <cstring>
 #include <malloc.h>
 
-// Reserve 4.5 MiB for linearAlloc (citro3d cmdbuf + VBO + 1.5 MiB texture staging arena + audio) instead of libctru's 32 MiB default.
+// Reserve 3.25 MiB for linearAlloc (citro3d cmdbuf + VBO + 1 MiB texture staging arena + audio + GSP FBs) instead of libctru's 32 MiB default.
 extern "C" {
-u32 __ctru_linear_heap_size = 4608u * 1024u;
+u32 __ctru_linear_heap_size = 3328u * 1024u;
 }
 
 namespace p2_psp {
@@ -23,7 +23,7 @@ constexpr int kTopWidth = 400;
 constexpr int kTopHeight = 240;
 constexpr std::size_t kAudioChannels = 6u;
 constexpr std::size_t kAudioBufFrames = 1024u;
-constexpr std::size_t kAudioBufCount = 3u;
+constexpr std::size_t kAudioBufCount = 2u;
 
 struct CtrAudioChannel {
     std::array<ndspWaveBuf, kAudioBufCount> wave_bufs{};

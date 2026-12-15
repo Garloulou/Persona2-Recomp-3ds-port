@@ -2,13 +2,15 @@
 
 #include "p2_3ds_gpu.hpp"
 #include "p2_cheats.hpp"
-#include "p2_d3d11_gpu.hpp"
 #include "p2_display_schedule.hpp"
 #include "p2_input.hpp"
-#include "p2_postprocess.hpp"
 #include "p2_savestate.hpp"
 #include "p2_soft_gpu.hpp"
+#if !defined(__3DS__)
+#include "p2_d3d11_gpu.hpp"
+#include "p2_postprocess.hpp"
 #include "p2_sdl_gpu.hpp"
+#endif
 
 #include <array>
 #include <atomic>
@@ -235,13 +237,16 @@ private:
 
     SoftwareGpu gpu_;
     CtrGpuBackend ctr_gpu_;
+#if !defined(__3DS__)
     gpu::D3D11GpuBackend d3d11_gpu_;
     gpu::SdlGpuBackend sdl_gpu_;
+#endif
     int active_backend_{0}; // 0:Software, 1:D3D11, 2:Vulkan, 4:3DS PICA200
 
     InputManager input_;
     PadSnapshot last_pad_{};
     std::vector<std::uint32_t> frame_rgba_;
+#if !defined(__3DS__)
     std::vector<std::uint32_t> latched_frame_rgba_;
     std::vector<std::uint32_t> prev_frame_rgba_;
     std::vector<std::uint32_t> interp_rgba_;
@@ -249,6 +254,9 @@ private:
     bool have_prev_frame_{false};
     FrameInterpolator interpolator_;
     Fsr1Upscaler fsr_;
+#else
+    bool have_prev_frame_{false};
+#endif
     DisplaySchedule display_schedule_;
     std::uint64_t last_hw_dump_frame_{};
 

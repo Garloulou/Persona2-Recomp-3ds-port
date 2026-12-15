@@ -41,7 +41,7 @@ public:
 private:
 #if defined(__3DS__)
     static constexpr std::uint64_t kCacheBlockSize = 32768u;  // 32 KB blocks
-    static constexpr std::size_t kCacheMaxBlocks = 16u;       // 512 KB ISO read-ahead cache
+    static constexpr std::size_t kCacheMaxBlocks = 8u;        // 256 KB ISO read-ahead cache
 #else
     static constexpr std::uint64_t kCacheBlockSize = 131072u; // 128 KB blocks
     static constexpr std::size_t kCacheMaxBlocks = 64u;       // 8 MB ISO read-ahead cache

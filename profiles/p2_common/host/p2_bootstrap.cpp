@@ -1,6 +1,8 @@
 #include "p2_frame_timing.hpp"
 #include "p2_bootstrap.hpp"
+#if !defined(__3DS__)
 #include "p2_discord_rpc.hpp"
+#endif
 #include "p2_hle.hpp"
 #include "p2_kernel.hpp"
 #include "p2_sdl_host.hpp"
@@ -372,9 +374,11 @@ int run_bootstrap(const ProfileIdentity &identity, int argc, char **argv) {
             [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &, std::uint32_t, std::int32_t) {
                 sdl_host().service_top_level_step(rt);
             });
+#if !defined(__3DS__)
         if (!headless) {
             discord_presence().start(identity.discord_app_id, identity.title, identity.discord_large_image);
         }
+#endif
 
         HleRegistrar hle(runtime);
         register_sysmem(hle);
@@ -404,11 +408,8 @@ int run_bootstrap(const ProfileIdentity &identity, int argc, char **argv) {
                     ++stubbed;
                 }
                 {
-                    const std::string name = runtime.nids().resolve(import.library, import.nid)
-                        .value_or(psprecomp::hex32(import.nid));
                     g_3ds_import_stubs.push_back(CtrImportStub{import.stub_address, import.library, import.nid});
-                    runtime.register_function(import.stub_address, &dispatch_3ds_import_stub,
-                        import.library + "::" + name);
+                    runtime.register_function(import.stub_address, &dispatch_3ds_import_stub, "");
                 }
             }
             std::sort(g_3ds_import_stubs.begin(), g_3ds_import_stubs.end(),

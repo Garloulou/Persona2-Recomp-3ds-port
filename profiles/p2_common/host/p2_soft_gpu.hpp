@@ -20,7 +20,7 @@ public:
     [[nodiscard]] const gpu::GeState &ge() const noexcept { return ge_; }
 
     void attach(psprecomp::GuestMemory &memory, bool rasterize);
-    void set_rasterize(bool enabled) noexcept { rasterize_ = enabled; }
+    void set_rasterize(bool enabled);
 
     void apply_transfer(psprecomp::GuestMemory &memory, const gpu::BlockTransfer &transfer);
     void apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCall &call);
