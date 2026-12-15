@@ -639,6 +639,7 @@ struct CtrGpuBackend::Impl {
             GSPGPU_FlushDataCache(entry_ptr->tex.data, static_cast<u32>(tex_bytes));
         }
         C3D_TexFlush(&entry_ptr->tex);
+        if (raw_rgba.capacity() > 65536u) std::vector<std::uint32_t>().swap(raw_rgba);
         if (prof_enabled) prof_morton_ticks += (svcGetSystemTick() - t3);
 
         CachedCtrTex *inserted = nullptr;

@@ -63,7 +63,11 @@ bool reuse_buffers() {
 // Swizzled textures are stored as 16-byte wide, 8-row blocks.
 void unswizzle(std::vector<std::uint8_t> &data, std::uint32_t row_bytes, std::uint32_t rows) {
     if (row_bytes % 16u != 0u || rows % 8u != 0u) return;
+#if defined(__3DS__)
+    static std::vector<std::uint8_t> kept;
+#else
     thread_local std::vector<std::uint8_t> kept;
+#endif
     std::vector<std::uint8_t> fresh;
     std::vector<std::uint8_t> &source = reuse_buffers() ? kept : fresh;
     source.assign(data.begin(), data.end());
@@ -533,11 +537,13 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
         return true;
     }
 
-    thread_local std::vector<std::uint8_t> kept;
-    std::vector<std::uint8_t> fresh;
 #if defined(__3DS__)
+    static std::vector<std::uint8_t> kept;
+    std::vector<std::uint8_t> fresh;
     const bool use_kept = reuse_buffers() && total <= 65536u;
 #else
+    thread_local std::vector<std::uint8_t> kept;
+    std::vector<std::uint8_t> fresh;
     const bool use_kept = reuse_buffers();
 #endif
     std::vector<std::uint8_t> &data = use_kept ? kept : fresh;
