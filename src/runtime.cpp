@@ -19,9 +19,10 @@ namespace psprecomp {
 namespace {
 // Sparse 16 KiB-page lookup table replacing the contiguous 7.5 MiB direct_functions_ /
 // direct_chainable_ vectors on 3DS without changing runtime.hpp.
+// A 512-byte chainable bitmask per page avoids allocating a second 16 KiB pointer array.
 struct CtrDirectPage {
     std::array<Runtime::RecompiledFunction, 4096u> funcs{};
-    std::array<Runtime::RecompiledFunction, 4096u> chain{};
+    std::array<std::uint32_t, 128u> chain_bits{};
 };
 struct CtrDirectTable {
     static constexpr std::uint32_t kBase = 0x08000000u;
@@ -46,7 +47,13 @@ struct CtrDirectTable {
         const std::uint32_t slot = (delta & (kPageBytes - 1u)) >> 2u;
         const bool was_set = pages[page]->funcs[slot] != nullptr;
         pages[page]->funcs[slot] = fn;
-        pages[page]->chain[slot] = chainable ? fn : nullptr;
+        const std::uint32_t word_idx = slot >> 5u;
+        const std::uint32_t bit_mask = std::uint32_t{1u} << (slot & 31u);
+        if (chainable && fn != nullptr) {
+            pages[page]->chain_bits[word_idx] |= bit_mask;
+        } else {
+            pages[page]->chain_bits[word_idx] &= ~bit_mask;
+        }
         if (!was_set && fn != nullptr) ++count;
         else if (was_set && fn == nullptr && count > 0u) --count;
     }
@@ -67,7 +74,10 @@ struct CtrDirectTable {
         const std::uint32_t delta = canonical_addr - kBase;
         const std::uint32_t page = delta >> 14u;
         if (page >= kNumPages || (delta & 3u) != 0u || !pages[page]) return nullptr;
-        return pages[page]->chain[(delta & (kPageBytes - 1u)) >> 2u];
+        const std::uint32_t slot = (delta & (kPageBytes - 1u)) >> 2u;
+        return (pages[page]->chain_bits[slot >> 5u] & (std::uint32_t{1u} << (slot & 31u))) != 0u
+            ? pages[page]->funcs[slot]
+            : nullptr;
     }
 };
 CtrDirectTable g_ctr_direct;

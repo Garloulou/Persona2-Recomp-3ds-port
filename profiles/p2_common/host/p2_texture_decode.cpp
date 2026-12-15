@@ -648,11 +648,24 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
             std::uint64_t lanes[4] = {
                 key, key ^ 0x9E3779B97F4A7C15ull, key ^ 0xC2B2AE3D27D4EB4Full, key ^ 0x165667B19E3779F9ull};
             std::uint32_t offset = 0;
-            for (; offset + 32u <= size; offset += 32u) {
-                for (int lane = 0; lane < 4; ++lane) {
-                    std::uint64_t word{};
-                    std::memcpy(&word, data + offset + static_cast<std::uint32_t>(lane) * 8u, sizeof(word));
-                    lanes[lane] = (lanes[lane] ^ word) * 0x100000001B3ull;
+            if ((reinterpret_cast<std::uintptr_t>(data) & 7u) == 0u) {
+                const auto *w64 = reinterpret_cast<const std::uint64_t *>(data);
+                const std::uint32_t qwords = size >> 3u;
+                std::uint32_t q = 0u;
+                for (; q + 4u <= qwords; q += 4u) {
+                    lanes[0] = (lanes[0] ^ w64[q]) * 0x100000001B3ull;
+                    lanes[1] = (lanes[1] ^ w64[q + 1u]) * 0x100000001B3ull;
+                    lanes[2] = (lanes[2] ^ w64[q + 2u]) * 0x100000001B3ull;
+                    lanes[3] = (lanes[3] ^ w64[q + 3u]) * 0x100000001B3ull;
+                }
+                offset = q << 3u;
+            } else {
+                for (; offset + 32u <= size; offset += 32u) {
+                    for (int lane = 0; lane < 4; ++lane) {
+                        std::uint64_t word{};
+                        std::memcpy(&word, data + offset + static_cast<std::uint32_t>(lane) * 8u, sizeof(word));
+                        lanes[lane] = (lanes[lane] ^ word) * 0x100000001B3ull;
+                    }
                 }
             }
             for (const std::uint64_t lane : lanes) mix(lane);
