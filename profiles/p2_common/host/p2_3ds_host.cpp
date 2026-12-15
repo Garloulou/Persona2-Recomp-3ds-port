@@ -11,9 +11,19 @@
 #include <cstring>
 #include <malloc.h>
 
-// Reserve 3.125 MiB for linearAlloc (citro3d cmdbuf + VBO + 1 MiB texture staging arena + audio + RGB565 FBs).
+// Reserve 3.125 MiB on Old 3DS (64 MiB), or 13.5 MiB on New 3DS / Azahar (96+ MiB) for MVD hardware H.264.
 extern "C" {
+u32 __stacksize__ = 256u * 1024u;
 u32 __ctru_linear_heap_size = 3200u * 1024u;
+void __real___system_allocateHeaps(void);
+void __wrap___system_allocateHeaps(void) {
+    if (osGetMemRegionSize(MEMREGION_APPLICATION) > 64u * 1024u * 1024u) {
+        __ctru_linear_heap_size = 13824u * 1024u;
+    } else {
+        __ctru_linear_heap_size = 3200u * 1024u;
+    }
+    __real___system_allocateHeaps();
+}
 }
 
 namespace p2_psp {
@@ -276,9 +286,9 @@ void ctr_host_note_hw_frame() {
             ctr_host_log(buf);
         }
     }
-    if (s_hw_frames == 300u || s_hw_frames == 900u || s_hw_frames == 1020u || s_hw_frames == 1050u ||
-        s_hw_frames == 1080u || s_hw_frames == 1110u || s_hw_frames == 1140u || s_hw_frames == 1200u ||
-        s_hw_frames == 1260u || s_hw_frames == 1320u) {
+    if (s_hw_frames == 300u || s_hw_frames == 900u || s_hw_frames == 1050u || s_hw_frames == 1140u ||
+        s_hw_frames == 1260u || s_hw_frames == 1440u || s_hw_frames == 1620u || s_hw_frames == 1800u ||
+        s_hw_frames == 2000u || s_hw_frames == 2200u) {
         if (std::FILE *chk = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) {
             std::fclose(chk);
             gspWaitForVBlank();

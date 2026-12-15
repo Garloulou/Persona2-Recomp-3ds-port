@@ -16,7 +16,7 @@ if(WIN32 AND NOT MSVC)
 endif()
 if(NINTENDO_3DS AND P2IS_3DS_HOT_AOT AND EXISTS "${P2IS_GENERATED_DIR}/generated_unit_0000.cpp")
     set(_p2is_3ds_hot_units
-        0000 0001 0002 0003 0005 0007 0016 0017 0019 0024 0029 0032 0049 0050 0051 0057
+        0000 0001 0002 0003 0004 0005 0007 0016 0017 0019 0024 0029 0032 0049 0050 0051 0057
         0102 0103 0108 0135 0136 0137 0138 0139 0140 0141 0142 0143 0202 0203 0205 0206
         0207 0208 0209 0210 0211 0212)
     set(P2IS_GENERATED host/generated_3ds_hot_registry.cpp)
@@ -24,7 +24,7 @@ if(NINTENDO_3DS AND P2IS_3DS_HOT_AOT AND EXISTS "${P2IS_GENERATED_DIR}/generated
         list(APPEND P2IS_GENERATED "${P2IS_GENERATED_DIR}/generated_unit_${_hot_unit}.cpp")
     endforeach()
     set_source_files_properties(${P2IS_GENERATED} PROPERTIES COMPILE_OPTIONS "-Os;-g0")
-    message(STATUS "p2is: 3DS hybrid hot-AOT mode enabled (38 hot units + interpreter)")
+    message(STATUS "p2is: 3DS hybrid hot-AOT mode enabled (39 hot units + interpreter)")
 elseif(NINTENDO_3DS)
     set(P2IS_GENERATED host/generated_stub.cpp)
     message(STATUS "p2is: 3DS interpreter mode enabled (compact binary)")

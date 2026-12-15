@@ -7,6 +7,7 @@ void register_recomp_unit_0(Runtime &runtime);
 void register_recomp_unit_1(Runtime &runtime);
 void register_recomp_unit_2(Runtime &runtime);
 void register_recomp_unit_3(Runtime &runtime);
+void register_recomp_unit_4(Runtime &runtime);
 void register_recomp_unit_5(Runtime &runtime);
 void register_recomp_unit_7(Runtime &runtime);
 void register_recomp_unit_16(Runtime &runtime);
@@ -42,8 +43,6 @@ void register_recomp_unit_210(Runtime &runtime);
 void register_recomp_unit_211(Runtime &runtime);
 void register_recomp_unit_212(Runtime &runtime);
 
-void recomp_unit_0004(Runtime &, AllegrexContext &) {}
-void recomp_unit_0004_entry(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &) {}
 void recomp_unit_0006(Runtime &, AllegrexContext &) {}
 void recomp_unit_0006_entry(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &) {}
 void recomp_unit_0008(Runtime &, AllegrexContext &) {}
@@ -399,6 +398,7 @@ void register_generated_functions(Runtime &runtime) {
     register_recomp_unit_1(runtime);
     register_recomp_unit_2(runtime);
     register_recomp_unit_3(runtime);
+    register_recomp_unit_4(runtime);
     register_recomp_unit_5(runtime);
     register_recomp_unit_7(runtime);
     register_recomp_unit_16(runtime);

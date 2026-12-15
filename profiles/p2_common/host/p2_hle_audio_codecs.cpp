@@ -20,6 +20,10 @@
 #if defined(P2_ANDROID_APP)
 #include <SDL3/SDL_log.h>
 #endif
+#if defined(__3DS__)
+#include "p2_3ds_host.hpp"
+#include <3ds.h>
+#endif
 
 #if defined(P2_HAS_FFMPEG)
 extern "C" {
@@ -268,6 +272,9 @@ struct MpegYuvFrame {
     std::vector<std::uint8_t> y;
     std::vector<std::uint8_t> u;
     std::vector<std::uint8_t> v;
+#if defined(__3DS__)
+    std::vector<std::uint16_t> rgb565;
+#endif
 };
 
 struct MpegState {
@@ -284,6 +291,18 @@ struct MpegState {
     std::uint64_t pictures{};
     std::map<std::uint32_t, MpegYuvFrame> ycbcr_buffers;
     MpegYuvFrame last_decoded_frame;
+    std::uint32_t last_ycbcr_buf{};
+#if defined(__3DS__)
+    bool mvd_active{};
+    bool mvd_failed{};
+    std::uint8_t *mvd_in{};
+    std::size_t mvd_in_cap{};
+    std::uint16_t *mvd_out{};
+    std::size_t mvd_out_cap{};
+    int mvd_w{480};
+    int mvd_h{272};
+    MVDSTD_Config mvd_cfg{};
+#endif
 #if defined(P2_HAS_FFMPEG)
     AVCodecContext *avc_ctx{};
     AVPacket *avc_pkt{};
@@ -292,15 +311,31 @@ struct MpegState {
     AVPacket *atrac_pkt{};
     AVFrame *atrac_frame{};
     std::uint16_t atrac_params{};
+#endif
     ~MpegState() {
+#if defined(__3DS__)
+        if (mvd_active) {
+            mvdstdExit();
+            mvd_active = false;
+        }
+        if (mvd_in != nullptr) {
+            linearFree(mvd_in);
+            mvd_in = nullptr;
+        }
+        if (mvd_out != nullptr) {
+            linearFree(mvd_out);
+            mvd_out = nullptr;
+        }
+#endif
+#if defined(P2_HAS_FFMPEG)
         if (avc_frame != nullptr) av_frame_free(&avc_frame);
         if (avc_pkt != nullptr) av_packet_free(&avc_pkt);
         if (avc_ctx != nullptr) avcodec_free_context(&avc_ctx);
         if (atrac_frame != nullptr) av_frame_free(&atrac_frame);
         if (atrac_pkt != nullptr) av_packet_free(&atrac_pkt);
         if (atrac_ctx != nullptr) avcodec_free_context(&atrac_ctx);
-    }
 #endif
+    }
 };
 
 constexpr std::uint32_t kMaxAtracIds = 6u;
@@ -364,13 +399,75 @@ std::uint32_t read_be32(const psprecomp::GuestMemory &memory, std::uint32_t addr
         static_cast<std::uint32_t>(memory.load8(addr + 3u));
 }
 
+#if defined(__3DS__)
+bool ctr_mvd_available() {
+    static const bool ready = [] {
+        bool is_new3ds = false;
+        const u32 app_mem = osGetMemRegionSize(MEMREGION_APPLICATION);
+        const Result ap_rc = APT_CheckNew3DS(&is_new3ds);
+        if (app_mem <= 64u * 1024u * 1024u && (R_FAILED(ap_rc) || !is_new3ds)) {
+            char msg[112];
+            std::snprintf(msg, sizeof(msg), "[3ds-mvd] Old3DS mode (app=%luM rc=0x%08lX n3ds=%d)",
+                static_cast<unsigned long>(app_mem / (1024u * 1024u)),
+                static_cast<unsigned long>(ap_rc), is_new3ds ? 1 : 0);
+            ctr_host_log(msg);
+            return false;
+        }
+        bool mvd_registered = false;
+        const Result reg_rc = srvIsServiceRegistered(&mvd_registered, "mvd:STD");
+        if (R_FAILED(reg_rc) || !mvd_registered) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[3ds-mvd] mvd:STD not registered (app=%luM n3ds=%d rc=0x%08lX reg=%d)",
+                static_cast<unsigned long>(app_mem / (1024u * 1024u)),
+                is_new3ds ? 1 : 0, static_cast<unsigned long>(reg_rc), mvd_registered ? 1 : 0);
+            ctr_host_log(msg);
+            return false;
+        }
+        Handle h = 0;
+        srvSetBlockingPolicy(true);
+        const Result mvd_rc = srvGetServiceHandle(&h, "mvd:STD");
+        srvSetBlockingPolicy(false);
+        if (R_FAILED(mvd_rc)) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[3ds-mvd] mvd:STD unavailable app=%luM n3ds=%d rc=0x%08lX",
+                static_cast<unsigned long>(app_mem / (1024u * 1024u)),
+                is_new3ds ? 1 : 0, static_cast<unsigned long>(mvd_rc));
+            ctr_host_log(msg);
+            return false;
+        }
+        svcCloseHandle(h);
+        {
+            char msg[112];
+            std::snprintf(msg, sizeof(msg), "[3ds-mvd] mvd:STD ready (app=%luM n3ds=%d), hardware H.264 enabled",
+                static_cast<unsigned long>(app_mem / (1024u * 1024u)), is_new3ds ? 1 : 0);
+            ctr_host_log(msg);
+        }
+        return true;
+    }();
+    return ready;
+}
+#endif
+
 bool skip_movies() {
     static const bool enabled = [] {
         const char *env = std::getenv("P2_SKIP_MOVIES");
+        if (env != nullptr) {
+            return env[0] == '1';
+        }
+#if defined(__3DS__)
+        if (ctr_mvd_available()) {
+            return false;
+        }
 #if defined(P2_HAS_FFMPEG)
-        return env != nullptr && env[0] == '1';
+        ctr_host_log("[3ds-ffmpeg] using libavcodec SW H.264 + ATRAC3+ decoder");
+        return false;
 #else
-        return env == nullptr || env[0] != '0';
+        return true;
+#endif
+#elif defined(P2_HAS_FFMPEG)
+        return false;
+#else
+        return true;
 #endif
     }();
     return enabled;
@@ -408,7 +505,7 @@ template <typename Ready> bool demux_packs_until(psprecomp::GuestMemory &memory,
     if (buffer == 0u) return ready();
     const std::uint32_t packets = memory.load32(buffer + mpeg_ring::kPackets);
     const std::uint32_t data = memory.load32(buffer + mpeg_ring::kData);
-    std::vector<std::uint8_t> pack(kMpegPackSize);
+    std::array<std::uint8_t, kMpegPackSize> pack{};
     while (!ready()) {
         const std::uint32_t filled = memory.load32(buffer + mpeg_ring::kFilled);
         if (filled == 0u || packets == 0u || data == 0u) {
@@ -773,7 +870,13 @@ bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> ann
         if (codec == nullptr) return false;
         AVCodecContext *ctx = avcodec_alloc_context3(codec);
         if (ctx == nullptr) return false;
+#if defined(__3DS__)
+        ctx->thread_count = 1;
+        ctx->skip_loop_filter = AVDISCARD_ALL;
+        ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+#else
         ctx->thread_count = 2;
+#endif
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             avcodec_free_context(&ctx);
             return false;
@@ -818,11 +921,18 @@ bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> ann
         got = true;
     }
     if (got) {
-        state.last_decoded_frame = out;
 #if defined(P2_ANDROID_APP)
         static bool logged = false;
         if (!logged) {
             SDL_Log("Persona 2 cinematic: H.264 frame decoded (%dx%d)", out.width, out.height);
+            logged = true;
+        }
+#elif defined(__3DS__)
+        static bool logged = false;
+        if (!logged) {
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "[3ds-ffmpeg] decoded first H.264 frame %dx%d", out.width, out.height);
+            ctr_host_log(msg);
             logged = true;
         }
 #endif
@@ -876,6 +986,147 @@ bool decode_mpeg_atrac_frame(MpegState &state, const MpegAccessUnit &au, std::in
     }
 #endif
     return decoded;
+}
+#endif
+
+#if defined(__3DS__)
+bool ensure_mvd_3ds(MpegState &state, int width, int height) {
+    if (state.mvd_active) return true;
+    if (state.mvd_failed) return false;
+
+    const int w = width > 0 ? width : 480;
+    const int h = height > 0 ? height : 272;
+    u32 work_size = MVD_DEFAULT_WORKBUF_SIZE;
+    MVDSTD_CalculateWorkBufSizeConfig calc{};
+    calc.level.enable = 1;
+    calc.level.flag = MVD_CALC_WITH_LEVEL_FLAG_ENABLE_CALC | MVD_CALC_WITH_LEVEL_FLAG_ENABLE_EXTRA_OP;
+    calc.level.level = MVD_H264_LEVEL_3_0;
+    calc.width = static_cast<u32>(w);
+    calc.height = static_cast<u32>(h);
+    u32 calc_size = 0;
+    if (R_SUCCEEDED(mvdstdCalculateBufferSize(&calc, &calc_size)) && calc_size > 0u) {
+        work_size = calc_size;
+    }
+    if (linearSpaceFree() < work_size + 512u * 1024u) {
+        work_size = std::min<u32>(work_size, MVD_DEFAULT_WORKBUF_SIZE);
+    }
+
+    const Result init_rc = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, work_size, nullptr);
+    if (R_FAILED(init_rc)) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "[3ds-mvd] mvdstdInit failed rc=0x%08lX (work=%luK lin=%luK)",
+            static_cast<unsigned long>(init_rc), static_cast<unsigned long>(work_size / 1024u),
+            static_cast<unsigned long>(linearSpaceFree() / 1024u));
+        ctr_host_log(msg);
+        state.mvd_failed = true;
+        return false;
+    }
+
+    state.mvd_in_cap = 256u * 1024u;
+    state.mvd_in = static_cast<std::uint8_t *>(linearMemAlign(state.mvd_in_cap, 0x40u));
+    state.mvd_out_cap = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * sizeof(std::uint16_t);
+    state.mvd_out = static_cast<std::uint16_t *>(linearMemAlign(state.mvd_out_cap, 0x40u));
+    if (state.mvd_in == nullptr || state.mvd_out == nullptr) {
+        ctr_host_log("[3ds-mvd] linearMemAlign failed for I/O buffers");
+        mvdstdExit();
+        if (state.mvd_in != nullptr) { linearFree(state.mvd_in); state.mvd_in = nullptr; }
+        if (state.mvd_out != nullptr) { linearFree(state.mvd_out); state.mvd_out = nullptr; }
+        state.mvd_failed = true;
+        return false;
+    }
+    state.mvd_w = w;
+    state.mvd_h = h;
+    mvdstdGenerateDefaultConfig(&state.mvd_cfg, static_cast<u32>(w), static_cast<u32>(h),
+        static_cast<u32>(w), static_cast<u32>(h), nullptr,
+        reinterpret_cast<u32 *>(state.mvd_out), reinterpret_cast<u32 *>(state.mvd_out));
+    state.mvd_active = true;
+    ctr_host_log("[3ds-mvd] hardware H.264 decoder initialized");
+    return true;
+}
+
+bool decode_mpeg_video_frame_3ds(MpegState &state, std::span<const std::uint8_t> annexb, MpegYuvFrame &out) {
+    if (annexb.empty()) return false;
+    const int req_w = out.width > 0 ? out.width : 480;
+    const int req_h = out.height > 0 ? out.height : 272;
+    if (!ensure_mvd_3ds(state, req_w, req_h)) return false;
+
+    const auto find_start = [&](std::size_t from) noexcept -> std::size_t {
+        for (std::size_t i = from; i + 3u < annexb.size(); ++i) {
+            if (annexb[i] == 0u && annexb[i + 1u] == 0u && annexb[i + 2u] == 1u) return i;
+        }
+        return annexb.size();
+    };
+
+    bool got = false;
+    std::size_t cur = find_start(0u);
+    while (cur < annexb.size()) {
+        std::size_t next = find_start(cur + 3u);
+        std::size_t nal_end = next;
+        if (next < annexb.size() && next > cur + 3u && annexb[next - 1u] == 0u) {
+            nal_end = next - 1u;
+        }
+        const std::size_t nal_size = nal_end - cur;
+        const std::uint8_t nal_type = (cur + 3u < annexb.size()) ? (annexb[cur + 3u] & 0x1Fu) : 0u;
+        if (nal_size >= 4u && nal_type != 9u) {
+            if (nal_size > state.mvd_in_cap) {
+                std::uint8_t *bigger = static_cast<std::uint8_t *>(linearMemAlign(nal_size, 0x40u));
+                if (bigger != nullptr) {
+                    linearFree(state.mvd_in);
+                    state.mvd_in = bigger;
+                    state.mvd_in_cap = nal_size;
+                }
+            }
+            if (nal_size <= state.mvd_in_cap) {
+                std::memcpy(state.mvd_in, annexb.data() + cur, nal_size);
+                GSPGPU_FlushDataCache(state.mvd_in, static_cast<u32>(nal_size));
+                MVDSTD_ProcessNALUnitOut tmpout{};
+                const Result prc = mvdstdProcessVideoFrame(state.mvd_in, nal_size, 0u, &tmpout);
+                if (!MVD_CHECKNALUPROC_SUCCESS(prc)) {
+                    static bool logged_err = false;
+                    if (!logged_err) {
+                        logged_err = true;
+                        char msg[128];
+                        std::snprintf(msg, sizeof(msg), "[3ds-mvd] ProcessVideoFrame type=%u sz=%zu rc=0x%08lX",
+                            static_cast<unsigned>(nal_type), nal_size, static_cast<unsigned long>(prc));
+                        ctr_host_log(msg);
+                    }
+                } else if ((nal_type == 1u || nal_type == 5u) &&
+                           prc != MVD_STATUS_PARAMSET && prc != MVD_STATUS_INCOMPLETEPROCESSING) {
+                    const Result rrc = mvdstdRenderVideoFrame(&state.mvd_cfg, true);
+                    if (rrc == MVD_STATUS_OK) {
+                        const std::size_t px_count =
+                            static_cast<std::size_t>(state.mvd_w) * static_cast<std::size_t>(state.mvd_h);
+                        GSPGPU_InvalidateDataCache(state.mvd_out, static_cast<u32>(px_count * sizeof(std::uint16_t)));
+                        out.width = state.mvd_w;
+                        out.height = state.mvd_h;
+                        out.rgb565.assign(state.mvd_out, state.mvd_out + px_count);
+                        got = true;
+                    } else {
+                        static bool logged_rerr = false;
+                        if (!logged_rerr) {
+                            logged_rerr = true;
+                            char msg[96];
+                            std::snprintf(msg, sizeof(msg), "[3ds-mvd] RenderVideoFrame rc=0x%08lX",
+                                static_cast<unsigned long>(rrc));
+                            ctr_host_log(msg);
+                        }
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+    if (got) {
+        static bool logged_first = false;
+        if (!logged_first) {
+            logged_first = true;
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "[3ds-mvd] decoded first H.264 frame %dx%d", out.width, out.height);
+            ctr_host_log(msg);
+        }
+        state.last_decoded_frame = out;
+    }
+    return got;
 }
 #endif
 
@@ -1369,11 +1620,35 @@ void register_mpeg(HleRegistrar &hle) {
             if (state->ycbcr_buffers.find(deref) != state->ycbcr_buffers.end()) target_buf = deref;
         }
         if (had_unit) {
-#if defined(P2_HAS_FFMPEG)
+#if defined(P2_HAS_FFMPEG) || defined(__3DS__)
             MpegYuvFrame &slot = state->ycbcr_buffers[target_buf];
-            if (!decode_mpeg_video_frame(*state, state->video_unit->payload, slot) &&
-                slot.y.empty() && !state->last_decoded_frame.y.empty()) {
-                slot = state->last_decoded_frame;
+            bool decoded_frame = false;
+#if defined(__3DS__)
+            if (ctr_mvd_available()) {
+                decoded_frame = decode_mpeg_video_frame_3ds(*state, state->video_unit->payload, slot);
+            }
+#endif
+#if defined(P2_HAS_FFMPEG)
+            if (!decoded_frame) {
+                decoded_frame = decode_mpeg_video_frame(*state, state->video_unit->payload, slot);
+            }
+#endif
+            if (decoded_frame) {
+                state->last_ycbcr_buf = target_buf;
+            } else {
+                auto prev = (state->last_ycbcr_buf != 0u && state->last_ycbcr_buf != target_buf)
+                    ? state->ycbcr_buffers.find(state->last_ycbcr_buf)
+                    : state->ycbcr_buffers.end();
+                const MpegYuvFrame *fallback =
+                    (prev != state->ycbcr_buffers.end()) ? &prev->second : &state->last_decoded_frame;
+#if defined(__3DS__)
+                if (slot.rgb565.empty() && !fallback->rgb565.empty()) {
+                    slot = *fallback;
+                } else
+#endif
+                if (slot.y.empty() && !fallback->y.empty()) {
+                    slot = *fallback;
+                }
             }
 #endif
             ++state->pictures;
@@ -1393,9 +1668,25 @@ void register_mpeg(HleRegistrar &hle) {
         if (it == state->ycbcr_buffers.end() && src_addr != 0u && rt.memory().contains(src_addr, 4u)) {
             it = state->ycbcr_buffers.find(rt.memory().load32(src_addr));
         }
-        const MpegYuvFrame *yuv = (it != state->ycbcr_buffers.end() && !it->second.y.empty())
-            ? &it->second
-            : (!state->last_decoded_frame.y.empty() ? &state->last_decoded_frame : nullptr);
+        const auto has_frame_pixels = [](const MpegYuvFrame &f) noexcept -> bool {
+#if defined(__3DS__)
+            return !f.y.empty() || !f.rgb565.empty();
+#else
+            return !f.y.empty();
+#endif
+        };
+        const MpegYuvFrame *yuv = nullptr;
+        if (it != state->ycbcr_buffers.end() && has_frame_pixels(it->second)) {
+            yuv = &it->second;
+        } else if (state->last_ycbcr_buf != 0u) {
+            auto prev = state->ycbcr_buffers.find(state->last_ycbcr_buf);
+            if (prev != state->ycbcr_buffers.end() && has_frame_pixels(prev->second)) {
+                yuv = &prev->second;
+            }
+        }
+        if (yuv == nullptr && has_frame_pixels(state->last_decoded_frame)) {
+            yuv = &state->last_decoded_frame;
+        }
 
         const std::uint32_t range_ptr = arg(ctx, 2);
         const std::uint32_t dst_stride = arg(ctx, 3);
@@ -1408,24 +1699,104 @@ void register_mpeg(HleRegistrar &hle) {
             const std::size_t dst_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(ry + rh) * 4u;
             if (rw > 0 && rh > 0) {
                 if (std::uint8_t *dst_ptr = rt.memory().raw_pointer(dst_addr, dst_bytes)) {
-                    for (int row = 0; row < rh; ++row) {
-                        const int sy = ry + row;
-                        const int cy = sy >> 1;
-                        const std::uint8_t *y_row = yuv->y.data() + static_cast<std::size_t>(sy) * yuv->y_stride;
-                        const std::uint8_t *u_row = yuv->u.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
-                        const std::uint8_t *v_row = yuv->v.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
-                        std::uint32_t *out_row = reinterpret_cast<std::uint32_t *>(
-                            dst_ptr + static_cast<std::size_t>(row) * dst_stride * 4u);
-                        for (int col = 0; col < rw; ++col) {
-                            const int sx = rx + col;
-                            const int cx = sx >> 1;
-                            const int c = static_cast<int>(y_row[sx]) - 16;
-                            const int d = static_cast<int>(u_row[cx]) - 128;
-                            const int e = static_cast<int>(v_row[cx]) - 128;
-                            const std::uint32_t r = static_cast<std::uint32_t>(std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255));
-                            const std::uint32_t g = static_cast<std::uint32_t>(std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255));
-                            const std::uint32_t b = static_cast<std::uint32_t>(std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255));
-                            out_row[col] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+#if defined(__3DS__)
+                    if (!yuv->rgb565.empty()) {
+                        for (int row = 0; row < rh; ++row) {
+                            const std::uint16_t *src_row =
+                                yuv->rgb565.data() + static_cast<std::size_t>(ry + row) * yuv->width + rx;
+                            std::uint32_t *out_row = reinterpret_cast<std::uint32_t *>(
+                                dst_ptr + static_cast<std::size_t>(row) * dst_stride * 4u);
+                            for (int col = 0; col < rw; ++col) {
+                                const std::uint16_t p = src_row[col];
+                                const std::uint32_t r5 = (p >> 11u) & 0x1Fu;
+                                const std::uint32_t g6 = (p >> 5u) & 0x3Fu;
+                                const std::uint32_t b5 = p & 0x1Fu;
+                                const std::uint32_t r = (r5 << 3u) | (r5 >> 2u);
+                                const std::uint32_t g = (g6 << 2u) | (g6 >> 4u);
+                                const std::uint32_t b = (b5 << 3u) | (b5 >> 2u);
+                                out_row[col] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        static constexpr auto kYuvClipLut = []() constexpr noexcept {
+                            std::array<std::uint8_t, 1024u> lut{};
+                            for (int i = 0; i < 1024; ++i) {
+                                const int v = i - 384;
+                                lut[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+                            }
+                            return lut;
+                        }();
+                        static constexpr auto kYTab = []() constexpr noexcept {
+                            std::array<int, 256u> t{};
+                            for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 298 * (i - 16);
+                            return t;
+                        }();
+                        static constexpr auto kCrTab = []() constexpr noexcept {
+                            std::array<int, 256u> t{};
+                            for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 409 * (i - 128) + 128;
+                            return t;
+                        }();
+                        static constexpr auto kCgUTab = []() constexpr noexcept {
+                            std::array<int, 256u> t{};
+                            for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = -100 * (i - 128) + 128;
+                            return t;
+                        }();
+                        static constexpr auto kCgVTab = []() constexpr noexcept {
+                            std::array<int, 256u> t{};
+                            for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = -208 * (i - 128);
+                            return t;
+                        }();
+                        static constexpr auto kCbTab = []() constexpr noexcept {
+                            std::array<int, 256u> t{};
+                            for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 516 * (i - 128) + 128;
+                            return t;
+                        }();
+                        const auto clamp_u8 = [](int v) noexcept -> std::uint32_t {
+                            return static_cast<std::uint32_t>(kYuvClipLut[std::clamp(v + 384, 0, 1023)]);
+                        };
+                        for (int row = 0; row < rh; ++row) {
+                            const int sy = ry + row;
+                            const int cy = sy >> 1;
+                            const std::uint8_t *y_row = yuv->y.data() + static_cast<std::size_t>(sy) * yuv->y_stride;
+                            const std::uint8_t *u_row = yuv->u.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
+                            const std::uint8_t *v_row = yuv->v.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
+                            std::uint32_t *out_row = reinterpret_cast<std::uint32_t *>(
+                                dst_ptr + static_cast<std::size_t>(row) * dst_stride * 4u);
+                            int col = 0;
+                            if ((rx & 1) == 0) {
+                                for (; col + 1 < rw; col += 2) {
+                                    const int sx = rx + col;
+                                    const int cx = sx >> 1;
+                                    const std::uint8_t u8 = u_row[cx];
+                                    const std::uint8_t v8 = v_row[cx];
+                                    const int r_chr = kCrTab[v8];
+                                    const int g_chr = kCgUTab[u8] + kCgVTab[v8];
+                                    const int b_chr = kCbTab[u8];
+                                    const int c0 = kYTab[y_row[sx]];
+                                    const int c1 = kYTab[y_row[sx + 1]];
+                                    out_row[col] = static_cast<std::uint32_t>(kYuvClipLut[((c0 + r_chr) >> 8) + 384]) |
+                                        (static_cast<std::uint32_t>(kYuvClipLut[((c0 + g_chr) >> 8) + 384]) << 8u) |
+                                        (static_cast<std::uint32_t>(kYuvClipLut[((c0 + b_chr) >> 8) + 384]) << 16u) |
+                                        0xFF000000u;
+                                    out_row[col + 1] = static_cast<std::uint32_t>(kYuvClipLut[((c1 + r_chr) >> 8) + 384]) |
+                                        (static_cast<std::uint32_t>(kYuvClipLut[((c1 + g_chr) >> 8) + 384]) << 8u) |
+                                        (static_cast<std::uint32_t>(kYuvClipLut[((c1 + b_chr) >> 8) + 384]) << 16u) |
+                                        0xFF000000u;
+                                }
+                            }
+                            for (; col < rw; ++col) {
+                                const int sx = rx + col;
+                                const int cx = sx >> 1;
+                                const int c = 298 * (static_cast<int>(y_row[sx]) - 16) + 128;
+                                const int d = static_cast<int>(u_row[cx]) - 128;
+                                const int e = static_cast<int>(v_row[cx]) - 128;
+                                const std::uint32_t r = clamp_u8((c + 409 * e) >> 8);
+                                const std::uint32_t g = clamp_u8((c - 100 * d - 208 * e) >> 8);
+                                const std::uint32_t b = clamp_u8((c + 516 * d) >> 8);
+                                out_row[col] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+                            }
                         }
                     }
                 }
@@ -1499,6 +1870,12 @@ void register_audio_codecs(HleRegistrar &hle) {
     register_sas_core(hle);
     register_atrac(hle);
     register_mpeg(hle);
+#if defined(__3DS__)
+    if (std::FILE *t = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) {
+        std::fclose(t);
+        (void)skip_movies();
+    }
+#endif
 }
 
 bool audio_codecs_snapshot_safe() {

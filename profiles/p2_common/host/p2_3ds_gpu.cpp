@@ -578,7 +578,19 @@ struct CtrGpuBackend::Impl {
         const std::uint32_t tiles_x = hw_w >> 3u;
         const std::uint32_t tiles_y = hw_h >> 3u;
         const auto tile_pack = [&](const auto *src_base, auto pack_fn, auto *out_ptr) {
+            constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 16u> kQuadOrder = {{
+                {0u, 0u}, {2u, 0u}, {0u, 2u}, {2u, 2u},
+                {4u, 0u}, {6u, 0u}, {4u, 2u}, {6u, 2u},
+                {0u, 4u}, {2u, 4u}, {0u, 6u}, {2u, 6u},
+                {4u, 4u}, {6u, 4u}, {4u, 6u}, {6u, 6u},
+            }};
             for (std::uint32_t ty = 0; ty < tiles_y; ++ty) {
+                const std::uint32_t ry_min = hw_h - 8u - (ty << 3u);
+                if (ry_min > orig_h) {
+                    std::memset(out_ptr, 0, static_cast<std::size_t>(tiles_x) * 64u * sizeof(*out_ptr));
+                    out_ptr += static_cast<std::size_t>(tiles_x) * 64u;
+                    continue;
+                }
                 decltype(src_base) row_ptrs[8];
                 for (std::uint32_t ly = 0; ly < 8u; ++ly) {
                     const std::uint32_t ry = hw_h - 1u - ((ty << 3u) + ly);
@@ -587,10 +599,18 @@ struct CtrGpuBackend::Impl {
                 }
                 for (std::uint32_t tx = 0; tx < tiles_x; ++tx) {
                     const std::uint32_t x0 = tx << 3u;
-                    if (x0 + 8u <= orig_w) {
-                        for (std::uint32_t m = 0; m < 64u; ++m) {
-                            const auto [lx, ly] = kMortonInv[m];
-                            *out_ptr++ = pack_fn(row_ptrs[ly][x0 + lx]);
+                    if (x0 > orig_w) {
+                        std::memset(out_ptr, 0, 64u * sizeof(*out_ptr));
+                        out_ptr += 64u;
+                    } else if (x0 + 8u <= orig_w) {
+                        for (const auto [qx, qy] : kQuadOrder) {
+                            const auto *r0 = row_ptrs[qy] + x0 + qx;
+                            const auto *r1 = row_ptrs[qy + 1u] + x0 + qx;
+                            out_ptr[0] = pack_fn(r0[0]);
+                            out_ptr[1] = pack_fn(r0[1]);
+                            out_ptr[2] = pack_fn(r1[0]);
+                            out_ptr[3] = pack_fn(r1[1]);
+                            out_ptr += 4u;
                         }
                     } else {
                         for (std::uint32_t m = 0; m < 64u; ++m) {
