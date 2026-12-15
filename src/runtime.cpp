@@ -531,7 +531,7 @@ void Runtime::register_function(std::uint32_t address, RecompiledFunction functi
     const bool chainable = name.starts_with("recomp_unit_");
     const std::uint32_t c = memory_.canonical(address);
     const bool in_direct = (c & 3u) == 0u && c >= GuestMemory::kPhysicalBase && g_ctr_direct_owner == this;
-    if (!chainable || !in_direct) {
+    if (!in_direct) {
         functions_[address] = FunctionEntry{function, chainable ? std::string{} : std::move(name)};
     }
     if ((c & 3u) != 0u || c < GuestMemory::kPhysicalBase) return;

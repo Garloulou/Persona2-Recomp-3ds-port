@@ -109,18 +109,21 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_sas_core.cpp"
         "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
         "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_texture_pack.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_prompt_glyphs.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_xbrz.cpp"
         "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_d3d11_gpu.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_sdl_gpu.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
         "${P2_COMMON_HOST_DIR}/p2_3ds_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_3ds_host.cpp"
         "${P2_COMMON_HOST_DIR}/p2_sdl_host.cpp")
+    if(NOT NINTENDO_3DS)
+        target_sources(${target_name} PRIVATE
+            "${P2_COMMON_HOST_DIR}/p2_texture_pack.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_prompt_glyphs.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_xbrz.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_d3d11_gpu.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_sdl_gpu.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
+            "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp")
+    endif()
     target_sources(${target_name} PRIVATE ${P2_PSP_SAVE_SOURCES})
     target_include_directories(${target_name} PRIVATE "${P2_COMMON_HOST_DIR}" "${P2_PSP_SAVE_DIR}" "${P2_PSP_SAVE_DEPS}")
     target_compile_definitions(${target_name} PRIVATE
@@ -263,11 +266,13 @@ function(p2_configure_host_target target_name)
     endif()
 
     if(NINTENDO_3DS)
-        target_compile_options(${target_name} PRIVATE -Wno-psabi)
+        target_compile_options(${target_name} PRIVATE -Wno-psabi -ffunction-sections -fdata-sections)
         target_link_options(${target_name} PRIVATE "-Wl,--gc-sections")
         target_link_libraries(${target_name} PRIVATE citro3d)
         set_source_files_properties(
             "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
+            PROPERTIES COMPILE_OPTIONS "-Os;-fomit-frame-pointer")
+        set_source_files_properties(
             "${P2_COMMON_HOST_DIR}/p2_3ds_gpu.cpp"
             "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
             "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
