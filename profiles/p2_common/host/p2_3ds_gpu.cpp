@@ -232,6 +232,9 @@ struct CtrGpuBackend::Impl {
     std::size_t staging_used{};
     std::vector<void *> pending_staging;
     bool logged_tex_fail{};
+    CachedCtrTex mpeg_cached_tex{};
+    std::uint16_t *mpeg_stage{};
+    std::uint32_t mpeg_vram_addr{};
     // Cached 3D transform components to avoid recomputing view*proj*vp across consecutive meshes.
     bool mtx_cache_valid{};
     float last_vp_xs{}, last_vp_xo{}, last_vp_ys{}, last_vp_yo{}, last_vp_zs{}, last_vp_zo{};
@@ -352,6 +355,14 @@ struct CtrGpuBackend::Impl {
     const CachedCtrTex *fetch_texture(const psprecomp::GuestMemory &memory, const gpu::TextureState &tex) {
         if (!tex.enabled || tex.width == 0u || tex.height == 0u || tex.address == 0u) return nullptr;
         ++prof_tex_lookups;
+        if (mpeg_cached_tex.valid && mpeg_vram_addr != 0u &&
+            (tex.address & 0x0FFFFFFFu) == mpeg_vram_addr &&
+            tex.format == gpu::TextureFormat::Rgba8888 && tex.width >= 480u && tex.height >= 272u) {
+            mpeg_cached_tex.orig_w = tex.width;
+            mpeg_cached_tex.orig_h = tex.height;
+            mpeg_cached_tex.last_used = ++serial;
+            return &mpeg_cached_tex;
+        }
         const std::uint8_t swiz = tex.swizzled ? 1u : 0u;
         const std::uint8_t tcc = tex.alpha_from_texture ? 1u : 0u;
         const auto match_memo = [&](const FrameTexMemo &m) noexcept -> bool {
@@ -578,7 +589,19 @@ struct CtrGpuBackend::Impl {
         const std::uint32_t tiles_x = hw_w >> 3u;
         const std::uint32_t tiles_y = hw_h >> 3u;
         const auto tile_pack = [&](const auto *src_base, auto pack_fn, auto *out_ptr) {
+            constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 16u> kQuadOrder = {{
+                {0u, 0u}, {2u, 0u}, {0u, 2u}, {2u, 2u},
+                {4u, 0u}, {6u, 0u}, {4u, 2u}, {6u, 2u},
+                {0u, 4u}, {2u, 4u}, {0u, 6u}, {2u, 6u},
+                {4u, 4u}, {6u, 4u}, {4u, 6u}, {6u, 6u},
+            }};
             for (std::uint32_t ty = 0; ty < tiles_y; ++ty) {
+                const std::uint32_t ry_min = hw_h - 8u - (ty << 3u);
+                if (ry_min > orig_h) {
+                    std::memset(out_ptr, 0, static_cast<std::size_t>(tiles_x) * 64u * sizeof(*out_ptr));
+                    out_ptr += static_cast<std::size_t>(tiles_x) * 64u;
+                    continue;
+                }
                 decltype(src_base) row_ptrs[8];
                 for (std::uint32_t ly = 0; ly < 8u; ++ly) {
                     const std::uint32_t ry = hw_h - 1u - ((ty << 3u) + ly);
@@ -587,10 +610,18 @@ struct CtrGpuBackend::Impl {
                 }
                 for (std::uint32_t tx = 0; tx < tiles_x; ++tx) {
                     const std::uint32_t x0 = tx << 3u;
-                    if (x0 + 8u <= orig_w) {
-                        for (std::uint32_t m = 0; m < 64u; ++m) {
-                            const auto [lx, ly] = kMortonInv[m];
-                            *out_ptr++ = pack_fn(row_ptrs[ly][x0 + lx]);
+                    if (x0 > orig_w) {
+                        std::memset(out_ptr, 0, 64u * sizeof(*out_ptr));
+                        out_ptr += 64u;
+                    } else if (x0 + 8u <= orig_w) {
+                        for (const auto [qx, qy] : kQuadOrder) {
+                            const auto *r0 = row_ptrs[qy] + x0 + qx;
+                            const auto *r1 = row_ptrs[qy + 1u] + x0 + qx;
+                            out_ptr[0] = pack_fn(r0[0]);
+                            out_ptr[1] = pack_fn(r0[1]);
+                            out_ptr[2] = pack_fn(r1[0]);
+                            out_ptr[3] = pack_fn(r1[1]);
+                            out_ptr += 4u;
                         }
                     } else {
                         for (std::uint32_t m = 0; m < 64u; ++m) {
@@ -698,6 +729,8 @@ struct CtrGpuBackend::Impl {
         }
     }
 };
+
+CtrGpuBackend *g_ctr_backend = nullptr;
 
 CtrGpuBackend::~CtrGpuBackend() {
     shutdown();
@@ -811,11 +844,13 @@ bool CtrGpuBackend::initialize() {
     }
     impl->initialized = true;
     impl_ = impl;
+    g_ctr_backend = this;
     return true;
 }
 
 void CtrGpuBackend::shutdown() {
     if (impl_ == nullptr) return;
+    if (g_ctr_backend == this) g_ctr_backend = nullptr;
     if (impl_->in_frame) {
         if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {
             GSPGPU_FlushDataCache(impl_->vbo + impl_->frame_slot * impl_->verts_per_frame,
@@ -835,6 +870,11 @@ void CtrGpuBackend::shutdown() {
     }
     impl_->dynamic_textures.clear();
     if (impl_->white_tex_valid) C3D_TexDelete(&impl_->white_tex);
+    if (impl_->mpeg_cached_tex.valid) C3D_TexDelete(&impl_->mpeg_cached_tex.tex);
+    if (impl_->mpeg_stage != nullptr) {
+        linearFree(impl_->mpeg_stage);
+        impl_->mpeg_stage = nullptr;
+    }
     impl_->free_pending_staging();
     if (impl_->staging_arena != nullptr) {
         linearFree(impl_->staging_arena);
@@ -852,6 +892,10 @@ void CtrGpuBackend::shutdown() {
 void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &memory, const gpu::BlockTransfer &transfer) {
     if (impl_ != nullptr && !impl_->is_display_target(transfer.destination & 0x1FFFFFFFu)) {
         ++impl_->memo_gen;
+        if (impl_->mpeg_vram_addr != 0u &&
+            (transfer.destination & 0x0FFFFFFFu) == impl_->mpeg_vram_addr) {
+            impl_->mpeg_vram_addr = 0u;
+        }
     }
     if (transfer.width == 0u || transfer.height == 0u || transfer.bytes_per_pixel == 0u) return;
     const std::uint32_t bpp = transfer.bytes_per_pixel;
@@ -1384,6 +1428,158 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
     }
 }
 
+bool ctr_gpu_upload_mpeg_yuv(std::uint32_t vram_addr, int width, int height,
+    const std::uint8_t *y, int y_stride, const std::uint8_t *u, const std::uint8_t *v, int uv_stride) {
+    auto *impl = (g_ctr_backend != nullptr) ? g_ctr_backend->impl_ : nullptr;
+    if (impl == nullptr || !impl->initialized || vram_addr == 0u ||
+        y == nullptr || u == nullptr || v == nullptr ||
+        width <= 0 || height <= 0 || width > 512 || height > 512 || (width & 7) != 0 || (height & 7) != 0) {
+        return false;
+    }
+
+    auto &m = impl->mpeg_cached_tex;
+    if (!m.valid) {
+        constexpr std::size_t kMpegTexBytes = 512u * 512u * 2u;
+        if (!C3D_TexInit(&m.tex, 512, 512, GPU_RGB565)) {
+            return false;
+        }
+        std::memset(m.tex.data, 0, kMpegTexBytes);
+        C3D_TexSetFilter(&m.tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&m.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        m.hw_w = 512u;
+        m.hw_h = 512u;
+        m.byte_size = kMpegTexBytes;
+        m.on_vram = false;
+        m.valid = true;
+    }
+
+    if (impl->in_frame && impl->st_tex == &m) {
+        impl->flush_batch();
+    }
+
+    static constexpr auto kYTab = []() constexpr noexcept {
+        std::array<int, 256u> t{};
+        for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 298 * (i - 16);
+        return t;
+    }();
+    static constexpr auto kCrTab = []() constexpr noexcept {
+        std::array<int, 256u> t{};
+        for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 409 * (i - 128) + 128;
+        return t;
+    }();
+    static constexpr auto kCgUTab = []() constexpr noexcept {
+        std::array<int, 256u> t{};
+        for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = -100 * (i - 128) + 128;
+        return t;
+    }();
+    static constexpr auto kCgVTab = []() constexpr noexcept {
+        std::array<int, 256u> t{};
+        for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = -208 * (i - 128);
+        return t;
+    }();
+    static constexpr auto kCbTab = []() constexpr noexcept {
+        std::array<int, 256u> t{};
+        for (int i = 0; i < 256; ++i) t[static_cast<std::size_t>(i)] = 516 * (i - 128) + 128;
+        return t;
+    }();
+    static constexpr auto kR5Lut = []() constexpr noexcept {
+        std::array<std::uint16_t, 1024u> lut{};
+        for (int i = 0; i < 1024; ++i) {
+            const int c = std::clamp(i - 384, 0, 255);
+            lut[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>((c & 0xF8) << 8);
+        }
+        return lut;
+    }();
+    static constexpr auto kG6Lut = []() constexpr noexcept {
+        std::array<std::uint16_t, 1024u> lut{};
+        for (int i = 0; i < 1024; ++i) {
+            const int c = std::clamp(i - 384, 0, 255);
+            lut[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>((c & 0xFC) << 3);
+        }
+        return lut;
+    }();
+    static constexpr auto kB5Lut = []() constexpr noexcept {
+        std::array<std::uint16_t, 1024u> lut{};
+        for (int i = 0; i < 1024; ++i) {
+            const int c = std::clamp(i - 384, 0, 255);
+            lut[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>(c >> 3);
+        }
+        return lut;
+    }();
+    static constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 16u> kQuadOrder = {{
+        {0u, 0u}, {2u, 0u}, {0u, 2u}, {2u, 2u},
+        {4u, 0u}, {6u, 0u}, {4u, 2u}, {6u, 2u},
+        {0u, 4u}, {2u, 4u}, {0u, 6u}, {2u, 6u},
+        {4u, 4u}, {6u, 4u}, {4u, 6u}, {6u, 6u},
+    }};
+
+    std::uint16_t *const dst_base = m.on_vram ? impl->mpeg_stage : static_cast<std::uint16_t *>(m.tex.data);
+    const int ty_begin = (512 - height) >> 3;
+    const int active_tx = width >> 3;
+    for (int ty = ty_begin; ty < 64; ++ty) {
+        const int tile_ry = 511 - (ty << 3);
+        std::uint16_t *const row_out = dst_base + (static_cast<std::size_t>(ty) << 12u);
+        for (int tx = 0; tx < active_tx; ++tx) {
+            const int x0 = tx << 3;
+            const int cx0 = x0 >> 1;
+            const std::uint8_t *y_ptrs[8];
+            for (int ly = 0; ly < 8; ++ly) {
+                y_ptrs[ly] = y + static_cast<std::size_t>(tile_ry - ly) * static_cast<std::size_t>(y_stride) + x0;
+            }
+            const std::uint8_t *u_ptrs[4];
+            const std::uint8_t *v_ptrs[4];
+            for (int qy = 0; qy < 4; ++qy) {
+                const int cy = (tile_ry - (qy << 1)) >> 1;
+                const std::size_t off = static_cast<std::size_t>(cy) * static_cast<std::size_t>(uv_stride) + cx0;
+                u_ptrs[qy] = u + off;
+                v_ptrs[qy] = v + off;
+            }
+            std::uint32_t *out32 = reinterpret_cast<std::uint32_t *>(row_out + (static_cast<std::size_t>(tx) << 6u));
+            for (const auto [qx, qy] : kQuadOrder) {
+                const std::uint8_t u8 = u_ptrs[qy >> 1u][qx >> 1u];
+                const std::uint8_t v8 = v_ptrs[qy >> 1u][qx >> 1u];
+                const int r_chr = kCrTab[v8];
+                const int g_chr = kCgUTab[u8] + kCgVTab[v8];
+                const int b_chr = kCbTab[u8];
+                const std::uint8_t *yr0 = y_ptrs[qy] + qx;
+                const std::uint8_t *yr1 = y_ptrs[qy + 1u] + qx;
+                const int c00 = kYTab[yr0[0]];
+                const int c01 = kYTab[yr0[1]];
+                const int c10 = kYTab[yr1[0]];
+                const int c11 = kYTab[yr1[1]];
+                const std::uint32_t p0 = static_cast<std::uint32_t>(
+                    kR5Lut[((c00 + r_chr) >> 8) + 384] | kG6Lut[((c00 + g_chr) >> 8) + 384] | kB5Lut[((c00 + b_chr) >> 8) + 384]);
+                const std::uint32_t p1 = static_cast<std::uint32_t>(
+                    kR5Lut[((c01 + r_chr) >> 8) + 384] | kG6Lut[((c01 + g_chr) >> 8) + 384] | kB5Lut[((c01 + b_chr) >> 8) + 384]);
+                const std::uint32_t p2 = static_cast<std::uint32_t>(
+                    kR5Lut[((c10 + r_chr) >> 8) + 384] | kG6Lut[((c10 + g_chr) >> 8) + 384] | kB5Lut[((c10 + b_chr) >> 8) + 384]);
+                const std::uint32_t p3 = static_cast<std::uint32_t>(
+                    kR5Lut[((c11 + r_chr) >> 8) + 384] | kG6Lut[((c11 + g_chr) >> 8) + 384] | kB5Lut[((c11 + b_chr) >> 8) + 384]);
+                out32[0] = p0 | (p1 << 16u);
+                out32[1] = p2 | (p3 << 16u);
+                out32 += 2;
+            }
+        }
+    }
+
+    const std::size_t flush_off = static_cast<std::size_t>(ty_begin) << 12u;
+    const std::size_t flush_bytes = static_cast<std::size_t>(64 - ty_begin) * 4096u * sizeof(std::uint16_t);
+    GSPGPU_FlushDataCache(dst_base + flush_off, static_cast<u32>(flush_bytes));
+    if (m.on_vram) {
+        C3D_TexUpload(&m.tex, impl->mpeg_stage);
+    }
+    C3D_TexFlush(&m.tex);
+    impl->mpeg_vram_addr = vram_addr & 0x0FFFFFFFu;
+    m.last_upload_frame = impl->prof_frames;
+    return true;
+}
+
+void ctr_gpu_clear_mpeg_tex() {
+    if (g_ctr_backend != nullptr && g_ctr_backend->impl_ != nullptr) {
+        g_ctr_backend->impl_->mpeg_vram_addr = 0u;
+    }
+}
+
 } // namespace p2_psp
 
 #else
@@ -1397,6 +1593,11 @@ void CtrGpuBackend::shutdown() {}
 void CtrGpuBackend::apply_transfer(psprecomp::GuestMemory &, const gpu::BlockTransfer &) {}
 void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &, const gpu::DrawCall &) {}
 void CtrGpuBackend::present(std::uint32_t) {}
+bool ctr_gpu_upload_mpeg_yuv(std::uint32_t, int, int, const std::uint8_t *, int, const std::uint8_t *,
+    const std::uint8_t *, int) {
+    return false;
+}
+void ctr_gpu_clear_mpeg_tex() {}
 } // namespace p2_psp
 
 #endif
