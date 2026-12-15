@@ -11,9 +11,9 @@
 #include <cstring>
 #include <malloc.h>
 
-// Reserve 3.25 MiB for linearAlloc (citro3d cmdbuf + VBO + texture staging + display + audio) instead of libctru's 32 MiB default.
+// Reserve 4.5 MiB for linearAlloc (citro3d cmdbuf + VBO + 1.5 MiB texture staging arena + audio) instead of libctru's 32 MiB default.
 extern "C" {
-u32 __ctru_linear_heap_size = 3328u * 1024u;
+u32 __ctru_linear_heap_size = 4608u * 1024u;
 }
 
 namespace p2_psp {
@@ -255,7 +255,7 @@ void ctr_host_note_hw_frame() {
     static u64 s_hw_prev = osGetTime();
     static std::uint64_t s_insn_prev = 0u;
     ++s_hw_frames;
-    if ((s_hw_frames % 60u) == 0u && s_hw_frames <= 780u) {
+    if ((s_hw_frames % 60u) == 0u && s_hw_frames <= 1800u) {
         static const bool s_diag = []() {
             if (std::FILE *t = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) { std::fclose(t); return true; }
             return false;
@@ -276,7 +276,9 @@ void ctr_host_note_hw_frame() {
             ctr_host_log(buf);
         }
     }
-    if (s_hw_frames == 60u || s_hw_frames == 300u || s_hw_frames == 420u || s_hw_frames == 540u || s_hw_frames == 660u || s_hw_frames == 780u) {
+    if (s_hw_frames == 300u || s_hw_frames == 900u || s_hw_frames == 1020u || s_hw_frames == 1050u ||
+        s_hw_frames == 1080u || s_hw_frames == 1110u || s_hw_frames == 1140u || s_hw_frames == 1200u ||
+        s_hw_frames == 1260u || s_hw_frames == 1320u) {
         if (std::FILE *chk = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) {
             std::fclose(chk);
             gspWaitForVBlank();

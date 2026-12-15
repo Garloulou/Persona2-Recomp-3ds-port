@@ -56,12 +56,8 @@ std::uint32_t bits_per_texel(TextureFormat format) {
 // P2_NO_BUFFER_REUSE: allocate the decoder's working buffers for every
 // texture, as before, instead of keeping them from one texture to the next.
 bool reuse_buffers() {
-#if defined(__3DS__)
-    return false;
-#else
     static const bool no_reuse = std::getenv("P2_NO_BUFFER_REUSE") != nullptr;
     return !no_reuse;
-#endif
 }
 
 // Swizzled textures are stored as 16-byte wide, 8-row blocks.
@@ -276,9 +272,7 @@ bool decode_texels_slow(const GuestMemory &memory, const TextureState &texture, 
 // the opaque black out was filled with, as before.)
 template <typename ReadClut>
 void decode_texels(ReadClut read_entry, const TextureState &texture, std::uint32_t width, std::uint32_t height,
-    std::uint32_t row_bytes, const std::vector<std::uint8_t> &data, std::vector<std::uint32_t> &out) {
-    const std::size_t size = data.size();
-    const std::uint8_t *bytes = data.data();
+    std::uint32_t row_bytes, const std::uint8_t *bytes, std::size_t size, std::vector<std::uint32_t> &out) {
     // Palette entries by their index into the CLUT: ((index >> shift) & mask)
     // | offset << 4 is below 512 for every mask and offset the GE takes.
     std::array<std::uint32_t, 512> palette{};
@@ -300,6 +294,15 @@ void decode_texels(ReadClut read_entry, const TextureState &texture, std::uint32
         const std::size_t fits = room / bytes_per_texel_times_two;
         return static_cast<std::uint32_t>(std::min<std::size_t>(fits, width));
     };
+    std::array<std::uint32_t, 256> direct_lut{};
+    const bool fast_clut = (texture.format == TextureFormat::Clut8 || texture.format == TextureFormat::Clut4) &&
+        texture.clut_offset == 0u && texture.clut_shift == 0u && texture.clut_mask <= 0xFFu;
+    if (fast_clut) {
+        const std::uint32_t n = (texture.format == TextureFormat::Clut4)
+            ? std::min<std::uint32_t>(16u, texture.clut_mask + 1u)
+            : (texture.clut_mask + 1u);
+        for (std::uint32_t i = 0; i < n; ++i) direct_lut[i] = read_entry(i);
+    }
     for (std::uint32_t y = 0; y < height; ++y) {
         const std::size_t row_offset = static_cast<std::size_t>(y) * row_bytes;
         const std::uint8_t *row = bytes + row_offset;
@@ -330,15 +333,31 @@ void decode_texels(ReadClut read_entry, const TextureState &texture, std::uint32
         }
         case TextureFormat::Clut4: {
             const std::uint32_t count = texels_in_row(row_offset, 1u);
-            for (std::uint32_t x = 0; x < count; ++x) {
-                const std::uint8_t byte = row[x / 2u];
-                line[x] = clut((x & 1u) != 0u ? (byte >> 4u) : (byte & 0xFu));
+            if (fast_clut) {
+                const std::uint32_t m4 = texture.clut_mask & 0xFu;
+                for (std::uint32_t x = 0; x + 1u < count; x += 2u) {
+                    const std::uint8_t b = row[x >> 1u];
+                    line[x] = direct_lut[b & m4];
+                    line[x + 1u] = direct_lut[(b >> 4u) & m4];
+                }
+                if ((count & 1u) != 0u) {
+                    line[count - 1u] = direct_lut[row[count >> 1u] & m4];
+                }
+            } else {
+                for (std::uint32_t x = 0; x < count; ++x) {
+                    const std::uint8_t byte = row[x / 2u];
+                    line[x] = clut((x & 1u) != 0u ? (byte >> 4u) : (byte & 0xFu));
+                }
             }
             break;
         }
         case TextureFormat::Clut8: {
             const std::uint32_t count = texels_in_row(row_offset, 2u);
-            for (std::uint32_t x = 0; x < count; ++x) line[x] = clut(row[x]);
+            if (fast_clut) {
+                for (std::uint32_t x = 0; x < count; ++x) line[x] = direct_lut[row[x] & texture.clut_mask];
+            } else {
+                for (std::uint32_t x = 0; x < count; ++x) line[x] = clut(row[x]);
+            }
             break;
         }
         case TextureFormat::Clut16: {
@@ -410,62 +429,118 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
 
     static const bool slow = std::getenv("P2_NO_FAST_TEXTURE_DECODE") != nullptr;
     const std::uint8_t *raw_src = !slow ? memory.raw_pointer(texture.address, total) : nullptr;
-    if (raw_src != nullptr && texture.swizzled && (row_bytes % 16u) == 0u && (height % 8u) == 0u &&
-        (texture.format == TextureFormat::Clut8 || texture.format == TextureFormat::Clut4)) {
-        std::array<std::uint32_t, 512> palette{};
-        std::array<std::uint8_t, 512> known{};
-        const auto clut = [&](std::uint32_t index) {
-            const std::uint32_t entry = ((index >> texture.clut_shift) & texture.clut_mask) | (texture.clut_offset << 4u);
-            if (entry >= palette.size()) return read_clut(memory, texture, index);
-            if (known[entry] == 0u) {
-                palette[entry] = read_clut(memory, texture, index);
-                known[entry] = 1u;
-            }
-            return palette[entry];
-        };
-        const std::uint32_t block_cols = row_bytes / 16u;
-        const std::uint32_t block_rows = height / 8u;
-        std::size_t off = 0u;
-        if (texture.format == TextureFormat::Clut8) {
+    if (raw_src != nullptr && texture.swizzled && (row_bytes % 16u) == 0u && (height % 8u) == 0u) {
+        if (texture.format == TextureFormat::Rgba8888 && (width * 4u) <= row_bytes) {
+            const std::uint32_t block_cols = row_bytes / 16u;
+            const std::uint32_t block_rows = height / 8u;
+            std::size_t off = 0u;
             for (std::uint32_t br = 0; br < block_rows; ++br) {
                 for (std::uint32_t bc = 0; bc < block_cols; ++bc) {
-                    const std::uint32_t x_base = bc * 16u;
+                    const std::uint32_t x_base = bc * 4u;
                     for (std::uint32_t r = 0; r < 8u; ++r) {
                         const std::uint32_t y = br * 8u + r;
                         if (x_base < width) {
-                            std::uint32_t *line = out.data() + static_cast<std::size_t>(y) * width + x_base;
-                            const std::uint32_t n = std::min<std::uint32_t>(16u, width - x_base);
-                            for (std::uint32_t k = 0; k < n; ++k) line[k] = clut(raw_src[off + k]);
+                            const std::uint32_t n = std::min<std::uint32_t>(4u, width - x_base);
+                            std::memcpy(out.data() + static_cast<std::size_t>(y) * width + x_base,
+                                raw_src + off, static_cast<std::size_t>(n) * 4u);
                         }
                         off += 16u;
                     }
                 }
             }
-        } else {
-            for (std::uint32_t br = 0; br < block_rows; ++br) {
-                for (std::uint32_t bc = 0; bc < block_cols; ++bc) {
-                    const std::uint32_t x_base = bc * 32u;
-                    for (std::uint32_t r = 0; r < 8u; ++r) {
-                        const std::uint32_t y = br * 8u + r;
-                        if (x_base < width) {
-                            std::uint32_t *line = out.data() + static_cast<std::size_t>(y) * width + x_base;
-                            const std::uint32_t n_px = std::min<std::uint32_t>(32u, width - x_base);
-                            for (std::uint32_t k = 0; k < n_px; ++k) {
-                                const std::uint8_t byte = raw_src[off + (k >> 1u)];
-                                line[k] = clut((k & 1u) != 0u ? (byte >> 4u) : (byte & 0xFu));
-                            }
-                        }
-                        off += 16u;
-                    }
-                }
-            }
+            return true;
         }
+        if (texture.format == TextureFormat::Clut8 || texture.format == TextureFormat::Clut4) {
+            std::array<std::uint32_t, 512> palette{};
+            std::array<std::uint8_t, 512> known{};
+            const auto clut = [&](std::uint32_t index) {
+                const std::uint32_t entry = ((index >> texture.clut_shift) & texture.clut_mask) | (texture.clut_offset << 4u);
+                if (entry >= palette.size()) return read_clut(memory, texture, index);
+                if (known[entry] == 0u) {
+                    palette[entry] = read_clut(memory, texture, index);
+                    known[entry] = 1u;
+                }
+                return palette[entry];
+            };
+            std::array<std::uint32_t, 256> direct_lut{};
+            const bool fast_clut = texture.clut_offset == 0u && texture.clut_shift == 0u && texture.clut_mask <= 0xFFu;
+            if (fast_clut) {
+                const std::uint32_t n = (texture.format == TextureFormat::Clut4)
+                    ? std::min<std::uint32_t>(16u, texture.clut_mask + 1u)
+                    : (texture.clut_mask + 1u);
+                for (std::uint32_t i = 0; i < n; ++i) direct_lut[i] = read_clut(memory, texture, i);
+            }
+            const std::uint32_t block_cols = row_bytes / 16u;
+            const std::uint32_t block_rows = height / 8u;
+            std::size_t off = 0u;
+            if (texture.format == TextureFormat::Clut8) {
+                for (std::uint32_t br = 0; br < block_rows; ++br) {
+                    for (std::uint32_t bc = 0; bc < block_cols; ++bc) {
+                        const std::uint32_t x_base = bc * 16u;
+                        for (std::uint32_t r = 0; r < 8u; ++r) {
+                            const std::uint32_t y = br * 8u + r;
+                            if (x_base < width) {
+                                std::uint32_t *line = out.data() + static_cast<std::size_t>(y) * width + x_base;
+                                const std::uint32_t n = std::min<std::uint32_t>(16u, width - x_base);
+                                if (fast_clut) {
+                                    for (std::uint32_t k = 0; k < n; ++k) line[k] = direct_lut[raw_src[off + k] & texture.clut_mask];
+                                } else {
+                                    for (std::uint32_t k = 0; k < n; ++k) line[k] = clut(raw_src[off + k]);
+                                }
+                            }
+                            off += 16u;
+                        }
+                    }
+                }
+            } else {
+                for (std::uint32_t br = 0; br < block_rows; ++br) {
+                    for (std::uint32_t bc = 0; bc < block_cols; ++bc) {
+                        const std::uint32_t x_base = bc * 32u;
+                        for (std::uint32_t r = 0; r < 8u; ++r) {
+                            const std::uint32_t y = br * 8u + r;
+                            if (x_base < width) {
+                                std::uint32_t *line = out.data() + static_cast<std::size_t>(y) * width + x_base;
+                                const std::uint32_t n_px = std::min<std::uint32_t>(32u, width - x_base);
+                                if (fast_clut) {
+                                    const std::uint32_t m4 = texture.clut_mask & 0xFu;
+                                    for (std::uint32_t k = 0; k + 1u < n_px; k += 2u) {
+                                        const std::uint8_t byte = raw_src[off + (k >> 1u)];
+                                        line[k] = direct_lut[byte & m4];
+                                        line[k + 1u] = direct_lut[(byte >> 4u) & m4];
+                                    }
+                                    if ((n_px & 1u) != 0u) {
+                                        line[n_px - 1u] = direct_lut[raw_src[off + ((n_px - 1u) >> 1u)] & m4];
+                                    }
+                                } else {
+                                    for (std::uint32_t k = 0; k < n_px; ++k) {
+                                        const std::uint8_t byte = raw_src[off + (k >> 1u)];
+                                        line[k] = clut((k & 1u) != 0u ? (byte >> 4u) : (byte & 0xFu));
+                                    }
+                                }
+                            }
+                            off += 16u;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    if (raw_src != nullptr && !texture.swizzled && !slow) {
+        decode_texels([&](std::uint32_t index) { return read_clut(memory, texture, index); }, texture, width, height,
+            row_bytes, raw_src, total, out);
         return true;
     }
 
     thread_local std::vector<std::uint8_t> kept;
     std::vector<std::uint8_t> fresh;
-    std::vector<std::uint8_t> &data = reuse_buffers() ? kept : fresh;
+#if defined(__3DS__)
+    const bool use_kept = reuse_buffers() && total <= 65536u;
+#else
+    const bool use_kept = reuse_buffers();
+#endif
+    std::vector<std::uint8_t> &data = use_kept ? kept : fresh;
     data.assign(total, 0u);
     if (slow) return decode_texels_slow(memory, texture, width, height, row_bytes, data, out);
     // The texels as one run of host memory where they are one, else byte by byte.
@@ -476,7 +551,7 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
     }
     if (texture.swizzled) unswizzle(data, row_bytes, height);
     decode_texels([&](std::uint32_t index) { return read_clut(memory, texture, index); }, texture, width, height,
-        row_bytes, data, out);
+        row_bytes, data.data(), data.size(), out);
     // P2_CHECK_TEXTURE_DECODE: every texture decoded both ways, compared.
     static const bool check = std::getenv("P2_CHECK_TEXTURE_DECODE") != nullptr;
     if (check) {
@@ -526,7 +601,7 @@ bool decode_snapshot(TextureSnapshot &snapshot, std::vector<std::uint32_t> &out)
     out.assign(static_cast<std::size_t>(texture.width) * texture.height, 0xFF000000u);
     if (texture.swizzled) unswizzle(snapshot.texels, snapshot.row_bytes, texture.height);
     decode_texels([&](std::uint32_t index) { return read_clut_copy(snapshot.clut, texture, index); }, texture,
-        texture.width, texture.height, snapshot.row_bytes, snapshot.texels, out);
+        texture.width, texture.height, snapshot.row_bytes, snapshot.texels.data(), snapshot.texels.size(), out);
     return true;
 }
 
