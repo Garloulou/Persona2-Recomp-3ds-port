@@ -26,6 +26,7 @@ constexpr std::uint32_t kFrameSlots = 2u;
 constexpr std::size_t kMaxCtrTextures = 128u;
 constexpr std::size_t kTexBudgetBytes = 4u * 1024u * 1024u;
 constexpr std::size_t kMinVramHeadroomBytes = 256u * 1024u;
+constexpr bool kDoubleAlphaAsAlpha = true;
 
 // The input format of the display transfer must match the colour format of the render target.
 [[nodiscard]] constexpr u32 display_transfer_flags(bool rgba8_target) noexcept {
@@ -163,10 +164,11 @@ constexpr auto kMortonInv = make_morton_inv_lut();
     case 5u: return GPU_ONE_MINUS_DST_ALPHA;
     // PSP "double alpha" factors (2*a). PICA200 has no x2 factor, so the plain alpha factor is the closest match
     // (the previous ONE/ZERO mapping turned soft blends into opaque/invisible draws).
-    case 6u: return GPU_SRC_ALPHA;
-    case 7u: return GPU_ONE_MINUS_SRC_ALPHA;
-    case 8u: return GPU_DST_ALPHA;
-    case 9u: return GPU_ONE_MINUS_DST_ALPHA;
+    // Set kDoubleAlphaAsAlpha to false to get the previous behaviour (6/8 -> ONE, 7/9 -> ZERO) for A/B testing.
+    case 6u: return kDoubleAlphaAsAlpha ? GPU_SRC_ALPHA : GPU_ONE;
+    case 7u: return kDoubleAlphaAsAlpha ? GPU_ONE_MINUS_SRC_ALPHA : GPU_ZERO;
+    case 8u: return kDoubleAlphaAsAlpha ? GPU_DST_ALPHA : GPU_ONE;
+    case 9u: return kDoubleAlphaAsAlpha ? GPU_ONE_MINUS_DST_ALPHA : GPU_ZERO;
     case 10u: return GPU_CONSTANT_COLOR;
     default: return is_src ? GPU_ONE : GPU_ZERO;
     }
@@ -1225,6 +1227,18 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
                 C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
                 C3D_TexEnvSrc(env, C3D_Alpha, tcc ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                break;
+            case 4u:
+                // PSP GE ADD: rgb = primary.rgb + tex.rgb, alpha = primary.a (* tex.a when TCC).
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD);
+                if (tcc) {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+                } else {
+                    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+                }
                 break;
             case 0u:
             default:
