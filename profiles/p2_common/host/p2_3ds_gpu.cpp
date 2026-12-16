@@ -23,13 +23,17 @@ namespace {
 
 constexpr std::uint32_t kVertsPerFrame = 8192u;
 constexpr std::uint32_t kFrameSlots = 2u;
-constexpr std::size_t kMaxCtrTextures = 64u;
+constexpr std::size_t kMaxCtrTextures = 128u;
+constexpr std::size_t kTexBudgetBytes = 4u * 1024u * 1024u;
 constexpr std::size_t kMinVramHeadroomBytes = 256u * 1024u;
 
-constexpr u32 kDisplayTransferFlags =
-    GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-    GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
-    GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+// The input format of the display transfer must match the colour format of the render target.
+[[nodiscard]] constexpr u32 display_transfer_flags(bool rgba8_target) noexcept {
+    return GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(rgba8_target ? GX_TRANSFER_FMT_RGBA8 : GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+}
 
 struct CtrVertex {
     float x{};
@@ -157,10 +161,12 @@ constexpr auto kMortonInv = make_morton_inv_lut();
     case 3u: return GPU_ONE_MINUS_SRC_ALPHA;
     case 4u: return GPU_DST_ALPHA;
     case 5u: return GPU_ONE_MINUS_DST_ALPHA;
-    case 6u:
-    case 8u: return GPU_ONE;
-    case 7u:
-    case 9u: return GPU_ZERO;
+    // PSP "double alpha" factors (2*a). PICA200 has no x2 factor, so the plain alpha factor is the closest match
+    // (the previous ONE/ZERO mapping turned soft blends into opaque/invisible draws).
+    case 6u: return GPU_SRC_ALPHA;
+    case 7u: return GPU_ONE_MINUS_SRC_ALPHA;
+    case 8u: return GPU_DST_ALPHA;
+    case 9u: return GPU_ONE_MINUS_DST_ALPHA;
     case 10u: return GPU_CONSTANT_COLOR;
     default: return is_src ? GPU_ONE : GPU_ZERO;
     }
@@ -346,7 +352,7 @@ struct CtrGpuBackend::Impl {
     void evict_textures_if_needed(std::size_t needed_bytes) {
         while (!textures.empty() &&
                (textures.size() >= kMaxCtrTextures ||
-                total_tex_bytes + needed_bytes > 3u * 1024u * 1024u ||
+                total_tex_bytes + needed_bytes > kTexBudgetBytes ||
                 vramSpaceFree() < needed_bytes + kMinVramHeadroomBytes)) {
             evict_oldest_texture();
         }
@@ -679,6 +685,12 @@ struct CtrGpuBackend::Impl {
         } else if (churn >= 2u && dynamic_textures.size() < 32u) {
             auto old_it = dynamic_textures.find(dyn_key_active);
             if (old_it != dynamic_textures.end()) {
+                // Pending batched draws may still reference the texture about to be replaced.
+                if (st_tex == &old_it->second) {
+                    flush_batch();
+                    st_tex = nullptr;
+                    state_valid = false;
+                }
                 if (old_it->second.byte_size <= total_tex_bytes) total_tex_bytes -= old_it->second.byte_size;
                 if (old_it->second.valid) C3D_TexDelete(&old_it->second.tex);
                 old_it->second = local_entry;
@@ -709,6 +721,21 @@ struct CtrGpuBackend::Impl {
         out_base = frame_slot * verts_per_frame + vbo_used;
         vbo_used += count;
         return vbo + out_base;
+    }
+
+    // Splits the frame *before* any GPU state is emitted, so a split can never drop the state of the draw
+    // that triggered it (setup_pipeline_state() invalidates the cached state on the new frame).
+    void ensure_vbo_room(std::uint32_t count) {
+        if (vbo == nullptr || count == 0u || count > verts_per_frame) return;
+        if (vbo_used + count <= verts_per_frame) return;
+        flush_batch();
+        if (vbo_used > 0u) {
+            GSPGPU_FlushDataCache(vbo + frame_slot * verts_per_frame, vbo_used * sizeof(CtrVertex));
+        }
+        C3D_FrameEnd(0);
+        frame_slot = (frame_slot + 1u) % kFrameSlots;
+        in_frame = false;
+        ensure_frame();
     }
 
     void submit_vbo(GPU_Primitive_t prim, std::uint32_t base, std::uint32_t count) {
@@ -751,8 +778,10 @@ bool CtrGpuBackend::initialize() {
         delete impl;
         return false;
     }
+    bool target_rgba8 = true;
     impl->target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     if (impl->target == nullptr) {
+        target_rgba8 = false;
         impl->target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB565, GPU_RB_DEPTH16);
     }
     if (impl->target == nullptr) {
@@ -764,7 +793,7 @@ bool CtrGpuBackend::initialize() {
         delete impl;
         return false;
     }
-    C3D_RenderTargetSetOutput(impl->target, GFX_TOP, GFX_LEFT, kDisplayTransferFlags);
+    C3D_RenderTargetSetOutput(impl->target, GFX_TOP, GFX_LEFT, display_transfer_flags(target_rgba8));
 
     if (p2_3ds_vshader_shbin_size > sizeof(impl->shbin_buf)) {
         ctr_host_log("[3ds-gpu] vshader buffer too small");
@@ -958,6 +987,20 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
     if (sx2 < sx1 || sy2 < sy1) return;
 
     const CachedCtrTex *tex = (!call.clear_mode && call.texture.enabled) ? impl_->fetch_texture(memory, call.texture) : nullptr;
+    {
+        const std::size_t n = call.indices.empty() ? call.vertices.size() : call.indices.size();
+        std::size_t need = 0u;
+        switch (call.primitive) {
+        case gpu::PrimitiveType::Triangles: need = (n / 3u) * 3u; break;
+        case gpu::PrimitiveType::TriangleStrip:
+        case gpu::PrimitiveType::TriangleFan: need = (n >= 3u && n <= 18u) ? (n - 2u) * 3u : n; break;
+        case gpu::PrimitiveType::Sprites:
+        case gpu::PrimitiveType::Lines: need = (n / 2u) * 6u; break;
+        case gpu::PrimitiveType::LineStrip: need = n >= 2u ? (n - 1u) * 6u : 0u; break;
+        default: break;
+        }
+        impl_->ensure_vbo_room(static_cast<std::uint32_t>(need));
+    }
     const std::uint8_t want_mag = (tex != nullptr && call.texture.mag_filter) ? 1u : 0u;
     const std::uint8_t want_min = (tex != nullptr && (call.texture.min_filter & 1u)) ? 1u : 0u;
     const std::uint8_t want_ws = (tex != nullptr && (call.texture.wrap_s == 1u || tex->orig_w != tex->hw_w)) ? 1u : 0u;
@@ -1244,10 +1287,15 @@ void CtrGpuBackend::apply_draw(psprecomp::GuestMemory &memory, const gpu::DrawCa
 
     const bool use_vtx_col = (call.has_vertex_color || call.clear_mode);
     const std::size_t count = call.indices.empty() ? call.vertices.size() : call.indices.size();
+    const bool indexed = !call.indices.empty();
+    const auto *const idx_data = call.indices.data();
+    const gpu::Vertex *const vtx_data = call.vertices.data();
+    const std::size_t vtx_last = call.vertices.size() - 1u;
+    const std::uint32_t mat_col = call.material_color;
     const auto make_vert = [&](std::size_t idx) -> CtrVertex {
-        const std::size_t vi = call.indices.empty() ? idx : call.indices[idx];
-        const gpu::Vertex &s = call.vertices[std::min(vi, call.vertices.size() - 1u)];
-        const std::uint32_t col = use_vtx_col ? s.color : call.material_color;
+        const std::size_t vi = indexed ? static_cast<std::size_t>(idx_data[idx]) : idx;
+        const gpu::Vertex &s = vtx_data[vi < vtx_last ? vi : vtx_last];
+        const std::uint32_t col = use_vtx_col ? s.color : mat_col;
         return CtrVertex{s.position[0], s.position[1], s.position[2], s.texcoord[0], s.texcoord[1], col};
     };
 
@@ -1388,6 +1436,8 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
     }
     const u64 tp0 = impl_->prof_enabled ? svcGetSystemTick() : 0u;
     ++impl_->memo_gen;
+    // A new frame must never skip its first clear (colour and depth would be stale).
+    impl_->has_clear_cache = false;
     if (impl_->in_frame) {
         impl_->flush_batch();
         if (impl_->vbo != nullptr && impl_->vbo_used > 0u) {
