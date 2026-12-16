@@ -836,7 +836,11 @@ bool CtrGpuBackend::initialize() {
         return false;
     }
 
-    for (std::size_t cap : std::array<std::size_t, 3>{1024u * 1024u, 768u * 1024u, 512u * 1024u}) {
+    // On Old 3DS the linear heap is only ~3.1 MiB (framebuffers, command buffer, VBO and audio already use most
+    // of it): never let the staging arena take more than half of what is left.
+    const std::size_t lin_budget = static_cast<std::size_t>(linearSpaceFree()) / 2u;
+    for (std::size_t cap : std::array<std::size_t, 4>{1024u * 1024u, 768u * 1024u, 512u * 1024u, 256u * 1024u}) {
+        if (cap > lin_budget && cap != 256u * 1024u) continue;
         impl->staging_arena = static_cast<std::uint8_t *>(linearAlloc(cap));
         if (impl->staging_arena != nullptr) {
             impl->staging_cap = cap;
