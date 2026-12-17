@@ -1467,7 +1467,12 @@ void CtrGpuBackend::present(std::uint32_t fb_addr) {
         impl_->in_frame = false;
     }
     if (impl_->prof_enabled) impl_->prof_present_ticks += (svcGetSystemTick() - tp0);
-    if ((++impl_->prof_frames % 60u) == 0u && impl_->prof_frames <= 1800u && impl_->prof_enabled) {
+#if defined(P2_3DS_PROFILE)
+    constexpr std::uint32_t kProfLogFrames = UINT32_MAX;
+#else
+    constexpr std::uint32_t kProfLogFrames = 1800u;
+#endif
+    if ((++impl_->prof_frames % 60u) == 0u && impl_->prof_frames <= kProfLogFrames && impl_->prof_enabled) {
         constexpr double kTicksPerMs = 268111.856; // SYSCLOCK_ARM11 / 1000
         char buf[256];
         std::snprintf(buf, sizeof(buf),
