@@ -5,6 +5,11 @@
 
 #include "psprecomp/common.hpp"
 
+#if defined(__3DS__) && defined(P2_3DS_PROFILE)
+#include "p2_3ds_host.hpp"
+#include <3ds.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -81,7 +86,13 @@ void trigger_ge_finish(const GeList &list) {
 
 void execute_ge_list(Runtime &rt, GeList &list) {
     if (list.done || list.pc == 0u) return;
+#if defined(__3DS__) && defined(P2_3DS_PROFILE)
+    const std::uint64_t ge_t0 = svcGetSystemTick();
+#endif
     const std::uint32_t next_pc = sdl_host().gpu().ge().execute(rt.memory(), list.pc, list.stall, list.done);
+#if defined(__3DS__) && defined(P2_3DS_PROFILE)
+    ctr_host_add_ge_ticks(svcGetSystemTick() - ge_t0);
+#endif
     list.pc = next_pc;
     if (list.done) trigger_ge_finish(list);
 }

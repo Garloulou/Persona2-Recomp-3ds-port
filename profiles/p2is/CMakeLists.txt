@@ -5,6 +5,8 @@ set(P2IS_GENERATED_DIR "${P2IS_PROFILE_DIR}/generated" CACHE PATH "Innocent Sin 
 if(NINTENDO_3DS)
     option(P2IS_3DS_HOT_AOT
         "Link the 24 hottest AOT units + interpreter fallback on 3DS (~14 MiB binary)" ON)
+    option(P2IS_3DS_PROFILE
+        "Record interpreted guest entry points on 3DS and log the hottest to boot.log (needs verify_on)" OFF)
 endif()
 if(ANDROID)
     option(P2IS_ANDROID_HOT_CODE_OPT
@@ -110,6 +112,12 @@ p2_configure_host_target(Yakumo)
 target_include_directories(Yakumo PRIVATE
     "${P2IS_PROFILE_DIR}/host")
 target_link_libraries(Yakumo PRIVATE psprecomp_core)
+if(NINTENDO_3DS AND P2IS_3DS_PROFILE)
+    # The interpreter only keeps its per-entry profile on 3DS when this is defined.
+    target_compile_definitions(psprecomp_core PRIVATE P2_3DS_PROFILE=1)
+    target_compile_definitions(Yakumo PRIVATE P2_3DS_PROFILE=1)
+    message(STATUS "p2is: 3DS interpreter hot-spot profiling enabled")
+endif()
 set_target_properties(Yakumo PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     ENABLE_EXPORTS TRUE

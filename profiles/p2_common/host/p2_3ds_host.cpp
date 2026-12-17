@@ -114,6 +114,16 @@ void ctr_host_log(const char *msg) {
     }
 }
 
+#if defined(P2_3DS_PROFILE)
+namespace {
+std::uint64_t g_ge_ticks = 0u;
+}
+
+void ctr_host_add_ge_ticks(std::uint64_t ticks) {
+    g_ge_ticks += ticks;
+}
+#endif
+
 void ctr_host_log_mem() {
     char buf[160];
     const u32 app_size = osGetMemRegionSize(MEMREGION_APPLICATION);
@@ -364,7 +374,13 @@ void ctr_host_note_hw_frame() {
     static u64 s_hw_prev = osGetTime();
     static std::uint64_t s_insn_prev = 0u;
     ++s_hw_frames;
-    if ((s_hw_frames % 60u) == 0u && s_hw_frames <= 1800u) {
+#if defined(P2_3DS_PROFILE)
+    // Profiling builds keep logging past the boot sequence so gameplay can be measured.
+    constexpr std::uint32_t kPerfLogFrames = UINT32_MAX;
+#else
+    constexpr std::uint32_t kPerfLogFrames = 1800u;
+#endif
+    if ((s_hw_frames % 60u) == 0u && s_hw_frames <= kPerfLogFrames) {
         static const bool s_diag = []() {
             if (std::FILE *t = std::fopen("sdmc:/3ds/p2is/verify_on", "rb")) { std::fclose(t); return true; }
             return false;
@@ -383,6 +399,28 @@ void ctr_host_note_hw_frame() {
                 delta_ms > 0u ? (60000.0 / static_cast<double>(delta_ms)) : 0.0,
                 static_cast<unsigned long long>(delta_insn));
             ctr_host_log(buf);
+#if defined(P2_3DS_PROFILE)
+            constexpr double kTicksPerMs = 268111.856; // SYSCLOCK_ARM11 / 1000
+            std::snprintf(buf, sizeof(buf), "[3ds-ge] f=%lu ge_ms=%.1f (of %llu)",
+                static_cast<unsigned long>(s_hw_frames), static_cast<double>(g_ge_ticks) / kTicksPerMs,
+                static_cast<unsigned long long>(delta_ms));
+            ctr_host_log(buf);
+            g_ge_ticks = 0u;
+            // Every 10 s: the guest entry points that cost the most interpreted instructions since the last
+            // report. These are the functions worth adding to the hot-AOT unit list.
+            if ((s_hw_frames % 600u) == 0u) {
+                const auto entries = psprecomp::interpreter_entry_profile();
+                const std::size_t shown = std::min<std::size_t>(entries.size(), 16u);
+                for (std::size_t i = 0; i < shown && entries[i].second != 0u; ++i) {
+                    std::snprintf(buf, sizeof(buf), "[3ds-hot] f=%lu pc=0x%08lX insn=%llu",
+                        static_cast<unsigned long>(s_hw_frames), static_cast<unsigned long>(entries[i].first),
+                        static_cast<unsigned long long>(entries[i].second));
+                    ctr_host_log(buf);
+                }
+                psprecomp::reset_interpreter_stats();
+                s_insn_prev = 0u;
+            }
+#endif
         }
     }
     if (s_hw_frames == 300u || s_hw_frames == 900u || s_hw_frames == 1050u || s_hw_frames == 1140u ||
