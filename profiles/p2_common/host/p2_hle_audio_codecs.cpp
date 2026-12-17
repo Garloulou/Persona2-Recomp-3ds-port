@@ -1674,9 +1674,9 @@ void register_mpeg(HleRegistrar &hle) {
 #endif
                 if (slot.y.empty() && !fallback->y.empty()) {
                     slot = *fallback;
-                } else
+                }
 #if defined(P2_HAS_FFMPEG)
-                if (!slot.av_ref && fallback->av_ref) {
+                else if (!slot.av_ref && fallback->av_ref) {
                     slot = *fallback;
                 }
 #endif
