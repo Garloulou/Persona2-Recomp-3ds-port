@@ -114,6 +114,16 @@ void ctr_host_log(const char *msg) {
     }
 }
 
+#if defined(P2_3DS_PROFILE)
+namespace {
+std::uint64_t g_ge_ticks = 0u;
+}
+
+void ctr_host_add_ge_ticks(std::uint64_t ticks) {
+    g_ge_ticks += ticks;
+}
+#endif
+
 void ctr_host_log_mem() {
     char buf[160];
     const u32 app_size = osGetMemRegionSize(MEMREGION_APPLICATION);
@@ -390,6 +400,12 @@ void ctr_host_note_hw_frame() {
                 static_cast<unsigned long long>(delta_insn));
             ctr_host_log(buf);
 #if defined(P2_3DS_PROFILE)
+            constexpr double kTicksPerMs = 268111.856; // SYSCLOCK_ARM11 / 1000
+            std::snprintf(buf, sizeof(buf), "[3ds-ge] f=%lu ge_ms=%.1f (of %llu)",
+                static_cast<unsigned long>(s_hw_frames), static_cast<double>(g_ge_ticks) / kTicksPerMs,
+                static_cast<unsigned long long>(delta_ms));
+            ctr_host_log(buf);
+            g_ge_ticks = 0u;
             // Every 10 s: the guest entry points that cost the most interpreted instructions since the last
             // report. These are the functions worth adding to the hot-AOT unit list.
             if ((s_hw_frames % 600u) == 0u) {
